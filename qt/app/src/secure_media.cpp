@@ -2,12 +2,16 @@
 
 #include "vault.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QStandardPaths>
 #include <QUuid>
 #include <mutex>
+#ifndef Q_OS_WIN
+#include <unistd.h>
+#endif
 
 namespace SecureMedia {
 
@@ -68,6 +72,20 @@ void clearExports() {
   if (exportDir.isEmpty()) return;
   QDir(exportDir).removeRecursively();
   exportDir.clear();
+}
+
+void removeStaleExports() {
+  // A copy is handed to another app for a drag or a paste; none is still in use half a day later, even if another
+  // instance of the app made it.
+  const QDir temp(QStandardPaths::writableLocation(QStandardPaths::TempLocation));
+  const QDateTime cutoff = QDateTime::currentDateTimeUtc().addSecs(-12 * 3600);
+  for (const QFileInfo &entry : temp.entryInfoList({QStringLiteral("room237-export-*")}, QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden | QDir::NoSymLinks)) {
+    if (entry.isSymLink() || entry.lastModified().toUTC() > cutoff) continue;
+#ifndef Q_OS_WIN
+    if (entry.ownerId() != uint(::getuid())) continue;
+#endif
+    QDir(entry.absoluteFilePath()).removeRecursively();
+  }
 }
 
 }  // namespace SecureMedia

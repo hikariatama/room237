@@ -76,6 +76,10 @@ void setContentProtected(QWidget *window, bool enabled) {
 }
 void configureWindow(QWidget *) {}
 int titleBarInset() { return 0; }
+void titleBarDoubleClick(QWidget *window) {
+  if (window->isFullScreen()) return;
+  window->isMaximized() ? window->showNormal() : window->showMaximized();
+}
 void layoutWindowControls(QWidget *) {}
 QByteArray fileManagerIcon() { return "folder"; }
 void activateApplication() {}

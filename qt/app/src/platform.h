@@ -14,6 +14,10 @@ bool reduceMotion();
 // Native title bar over the content on macOS; regular frame elsewhere.
 void configureWindow(QWidget *window);
 int titleBarInset();  // Height the traffic lights occupy inside the content, 0 when the frame is outside it.
+// Height of the strip at the top of the content that moves the window: the traffic lights and the header beside
+// them. 0 with a native frame, which has a title bar of its own.
+inline int titleBand() { return titleBarInset() > 0 ? titleBarInset() + 28 : 0; }
+void titleBarDoubleClick(QWidget *window);  // What a double click on the title bar does, per the system setting.
 void activateApplication();
 void roundSurface(QWindow *surface, int radius);  // Rounds a native child surface where a region mask stays jagged or has no effect.
 void layoutWindowControls(QWidget *window);  // Positions the traffic lights inside the content.

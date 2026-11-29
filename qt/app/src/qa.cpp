@@ -346,7 +346,13 @@ void QaDriver::handle(const QJsonObject &c) {
       const QEvent::Type type = action == QLatin1String("press") ? QEvent::MouseButtonPress : action == QLatin1String("release") ? QEvent::MouseButtonRelease : action == QLatin1String("doubleclick") ? QEvent::MouseButtonDblClick : QEvent::MouseMove;
       const Qt::MouseButton button = type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
       const Qt::MouseButtons buttons = type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton;
-      QMouseEvent event(type, local, local, global, button, buttons, Qt::NoModifier);
+      Qt::KeyboardModifiers modifiers;
+      for (const QJsonValue &name : c.value(QLatin1String("modifiers")).toArray()) {
+        if (name.toString() == QLatin1String("ctrl")) modifiers |= Qt::ControlModifier;
+        else if (name.toString() == QLatin1String("shift")) modifiers |= Qt::ShiftModifier;
+        else if (name.toString() == QLatin1String("meta")) modifiers |= Qt::MetaModifier;
+      }
+      QMouseEvent event(type, local, local, global, button, buttons, modifiers);
       QCoreApplication::sendEvent(target, &event);
     }
     reply(id, QJsonObject{{QStringLiteral("target"), QString::fromLatin1(target->metaObject()->className())}});

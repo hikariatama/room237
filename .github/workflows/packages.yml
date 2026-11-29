@@ -1,14 +1,18 @@
 # Builds, verifies and tests the Room237 packages on GitHub-hosted runners; uploads them as workflow artifacts.
-# Needs no secrets: the loopback QA feed is signed with a throwaway key, and the release feed is assembled unsigned.
-# release.yml calls this workflow and signs the feed with the production key in a separate job.
+# The build jobs need no secrets: the loopback QA feed is signed with a throwaway key, and "assemble" checks the
+# release layout with an unsigned feed.
+# On master (push or manual run) the "release" job signs the feed with the production key and creates the DRAFT
+# release room237-v<qt/VERSION>, or replaces the assets and target commit of that draft if it exists. Once that
+# version is published, master builds only report a notice until qt/VERSION changes. The job never publishes a
+# release and never creates a tag; publishing the draft (which creates the tag) stays manual.
 # Toolchains and their checksums: qt/packaging/ci/deps.lock.json, requirements.txt, apt-packages.txt.
+# Release setup (environment "release", secrets): qt/packaging/BUILD.md, "Release on GitHub".
 name: packages
 on:
   pull_request:
   push:
     branches: [master]
   workflow_dispatch:
-  workflow_call:
 permissions:
   contents: read
 concurrency:
@@ -137,3 +141,102 @@ jobs:
             --repo "$GITHUB_REPOSITORY" --tag "room237-v$version" --out "$RUNNER_TEMP/release" \
             "$RUNNER_TEMP"/packages/packages-*/packages
           cat "$RUNNER_TEMP/release/SHA256SUMS"
+
+  release:
+    needs: [macos, linux, windows]
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash # -eo pipefail: a failed gh api in a pipeline fails the step
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Find the release of this version
+        id: target
+        run: |
+          version=$(cat qt/VERSION)
+          tag="room237-v$version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$tag\") | {id, draft}" | jq -s .)
+          if [[ $(jq '[.[] | select(.draft | not)] | length' <<<"$releases") != 0 ]]; then
+            echo "::notice::$tag is already published; change qt/VERSION to release this commit"
+            echo "action=none" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq "map(select(.ref == \"refs/tags/$tag\")) | length")" != 0 ]]; then
+            echo "tag $tag exists without a published release" >&2; exit 1
+          fi
+          case $(jq length <<<"$releases") in
+            0) echo "action=create" >> "$GITHUB_OUTPUT" ;;
+            1) echo "action=update" >> "$GITHUB_OUTPUT"
+               echo "RELEASE_ID=$(jq '.[0].id' <<<"$releases")" >> "$GITHUB_ENV" ;;
+            *) echo "several drafts named $tag; delete all but one" >&2; exit 1 ;;
+          esac
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.target.outputs.action != 'none'
+        with:
+          pattern: packages-*
+          path: ${{ runner.temp }}/packages
+      - name: Bootstrap
+        if: steps.target.outputs.action != 'none'
+        run: qt/packaging/ci/bootstrap.sh release "$RUNNER_TEMP/r237"
+      - name: Assemble and sign the update feed
+        if: steps.target.outputs.action != 'none'
+        env:
+          ROOM237_UPDATER_PRIVATE_KEY: ${{ secrets.ROOM237_UPDATER_PRIVATE_KEY }}
+          ROOM237_UPDATER_KEY_PASSWORD: ${{ secrets.ROOM237_UPDATER_KEY_PASSWORD }}
+        run: |
+          [[ -n "$ROOM237_UPDATER_PRIVATE_KEY" ]] || { echo "secret ROOM237_UPDATER_PRIVATE_KEY is not set" >&2; exit 1; }
+          key_dir=$(mktemp -d "$RUNNER_TEMP/key.XXXXXX")
+          trap 'rm -rf "$key_dir"' EXIT
+          (umask 077; printf '%s\n' "$ROOM237_UPDATER_PRIVATE_KEY" > "$key_dir/updater.key")
+          unset ROOM237_UPDATER_PRIVATE_KEY
+          "$RUNNER_TEMP/r237/venv/bin/python" qt/packaging/assemble_release.py --key "$key_dir/updater.key" \
+            --repo "$GITHUB_REPOSITORY" --tag "$TAG" --out "$RUNNER_TEMP/release" \
+            "$RUNNER_TEMP"/packages/packages-*/packages
+          cat "$RUNNER_TEMP/release/SHA256SUMS"
+      - name: Create the draft release
+        if: steps.target.outputs.action == 'create'
+        run: |
+          id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" \
+            -f name="Room237 $VERSION" -F draft=true -f make_latest=false \
+            -f body=$'See the assets to download this version and install.\n\nFor MacOS, run `sudo xattr -c /Applications/Room237.app` after drag&dropping the app.' \
+            --jq .id)
+          echo "RELEASE_ID=$id" >> "$GITHUB_ENV"
+          echo "created draft $TAG ($id) at $GITHUB_SHA"
+      - name: Upload the assets
+        if: steps.target.outputs.action != 'none'
+        run: |
+          # Same-named assets are replaced; title and notes of an existing draft stay as edited.
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "$RUNNER_TEMP"/release/*
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq '.[] | "\(.id) \(.name)"' |
+            while read -r asset name; do
+              if [[ ! -f "$RUNNER_TEMP/release/$name" ]]; then
+                echo "removing stale asset $name"
+                gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset"
+              fi
+            done
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -f target_commitish="$GITHUB_SHA" --silent
+      - name: Check the draft
+        if: steps.target.outputs.action != 'none'
+        run: |
+          read -r draft target < <(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq '"\(.draft) \(.target_commitish)"')
+          [[ "$draft" == true && "$target" == "$GITHUB_SHA" ]] || { echo "release $RELEASE_ID: draft=$draft target=$target" >&2; exit 1; }
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" \
+            --jq '.[] | "\(.name) \(.size) \(.state)"' | sort > "$RUNNER_TEMP/remote-assets.txt"
+          (cd "$RUNNER_TEMP/release" && for f in *; do echo "$f $(stat -c %s "$f") uploaded"; done) | sort > "$RUNNER_TEMP/local-assets.txt"
+          diff "$RUNNER_TEMP/local-assets.txt" "$RUNNER_TEMP/remote-assets.txt"
+          echo "draft $TAG at $GITHUB_SHA: $(wc -l < "$RUNNER_TEMP/local-assets.txt") assets"

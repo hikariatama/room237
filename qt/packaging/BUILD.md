@@ -6,15 +6,12 @@ on Linux (or macOS). It builds version N from `qt/VERSION` and N+1 (next patch) 
 loopback QA feed with a throwaway key and publishes nothing. `assemble_release.py` then joins the packages of all
 platforms into one release directory with the production update feed.
 
-The GitHub workflows run exactly these scripts on GitHub-hosted runners:
-
-- `.github/workflows/packages.yml` (pull requests, pushes to `master`, manual): builds, verifies and tests every
-  platform and assembles the release layout with an unsigned feed. It uses no secrets.
-- `.github/workflows/release.yml` (manual only): runs `packages.yml` for the selected commit, signs the feed with the
-  production key and creates a **draft** release targeting that commit. It never publishes, never marks a release as
-  latest and creates no tag; publishing the draft stays a manual decision.
-
-Neither workflow has run on GitHub yet; until it has, treat them as prepared, not as proven.
+The GitHub workflow `.github/workflows/packages.yml` runs exactly these scripts on GitHub-hosted runners. On pull
+requests, pushes to `master` and manual runs it builds, verifies and tests every platform and assembles the release
+layout with an unsigned feed; these jobs use no secrets. On `master` (push or manual run) its `release` job also signs
+the feed with the production key and creates or updates the **draft** release of `qt/VERSION` (see "Release on
+GitHub"). It never publishes, never marks a release as latest and creates no tag; publishing the draft stays a manual
+decision.
 
 ## Pinned inputs
 
@@ -84,13 +81,20 @@ The deb is updated through the package manager.
 
 ## Release on GitHub
 
-1. Create the environment `release` (Settings → Environments) with required reviewers, and add its secrets:
+1. Create the environment `release` (Settings → Environments) and add its secrets:
    - `ROOM237_UPDATER_PRIVATE_KEY`: the content of the production updater key file (the Tauri-format key: one line
      of base64 around a minisign secret key; a plain minisign secret key file also works);
    - `ROOM237_UPDATER_KEY_PASSWORD`: the key password, only if the key has one.
-   No other job or workflow reads these secrets; pull requests never see them.
-2. Run the `release` workflow on the commit to release, with `version` equal to `qt/VERSION`. It refuses if a release,
-   draft or tag `room237-v<version>` already exists.
+   Limit its deployment branches to `master`. Required reviewers make every `master` build wait for an approval
+   before the draft is touched; leave them out for drafts without a manual step. No other job reads these secrets;
+   pull requests never see them.
+2. Every `master` build ends with the `release` job for the version in `qt/VERSION`, tag `room237-v<version>`:
+   - no release with that tag: it creates a draft targeting the built commit, titled `Room237 <version>`;
+   - a draft with that tag: it replaces the draft's assets with the new ones, removes assets the build no longer
+     produces and moves the target to the built commit; the title and notes stay as edited;
+   - a published release with that tag: it changes nothing and leaves a notice; change `qt/VERSION` to release again.
+   It stops with an error if the tag exists without a published release or several drafts carry the tag. A manual run
+   of `packages` on `master` does the same for the current head.
 3. Review the draft: every package, `SHA256SUMS`, `trust-public-key.txt`, `sbom-core.json`, `THIRD_PARTY_NOTICES.md`,
    `qt-update.json` and `qt-update.json.minisig`. Publishing it creates the tag on the target commit.
 

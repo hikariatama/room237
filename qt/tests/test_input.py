@@ -110,11 +110,14 @@ try:
     check("heart does not open the viewer", not app.op("viewer_state")["open"])
     send(op="click", x=rect["x"] + rect["w"] - 14, y=rect["y"] + 14)
     wait(lambda: not app.op("item", index=1)["favorite"])
-    # A click selects; a double click opens the viewer. Arrows and Esc work with real keys.
-    send(op="click", x=x, y=y)
-    check("click selects without opening", app.op("selection")["count"] == 1 and not app.op("viewer_state")["open"])
+    # Cmd-click selects; a click opens the viewer, and the second click of a double click does not zoom it.
+    # Arrows and Esc work with real keys.
+    send(op="click", x=x, y=y, flags=["cmd"])
+    check("cmd-click selects without opening", app.op("selection")["count"] == 1 and not app.op("viewer_state")["open"])
+    app.op("select_clear")
     send(op="click", x=x, y=y, count=2)
-    check("double click opens viewer", wait(lambda: app.op("viewer_state")["ready"]))
+    check("click opens viewer", wait(lambda: app.op("viewer_state")["ready"]))
+    check("double click does not zoom", app.op("viewer_state").get("zoom", 1) <= 1.001, app.op("viewer_state"))
     first = app.op("viewer_state")["path"]
     time.sleep(0.3)
     send(op="key", code=124)

@@ -59,6 +59,16 @@ void configureWindow(QWidget *window) {
     [center addObserverForName:name object:native queue:nil usingBlock:reapply];
 }
 int titleBarInset() { return 36; }
+// System Settings > Desktop & Dock > "Double-click a window's title bar to": Zoom, Fill, Minimize or Do Nothing.
+void titleBarDoubleClick(QWidget *window) {
+  NSWindow *native = reinterpret_cast<NSView *>(window->winId()).window;
+  if (!native || (native.styleMask & NSWindowStyleMaskFullScreen)) return;
+  NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+  NSString *action = [defaults stringForKey:@"AppleActionOnDoubleClick"];
+  if ([action isEqualToString:@"None"]) return;
+  if ([action isEqualToString:@"Minimize"] || (!action && [defaults boolForKey:@"AppleMiniaturizeOnDoubleClick"])) [native performMiniaturize:nil];
+  else [native performZoom:nil];
+}
 void activateApplication() { [NSApp activateIgnoringOtherApps:YES]; }
 void roundSurface(QWindow *surface, int radius) {
   if (!nativeViews()) return;

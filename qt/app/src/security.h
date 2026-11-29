@@ -56,6 +56,8 @@ public:
   void qaReveal() { showKey(true); }
   void qaShowCheck() { showCheck(); }
 #endif
+  // The key of a root set up while its setup dialog was gone; shown alone until it is confirmed.
+  void presentRecoveryKey(const QString &key);
 private:
   void submit();
   void showRecoveryKey(const QString &key);

@@ -1,5 +1,6 @@
 #pragma once
 // Virtualized duplicate groups on top of the core's disk index.
+#include <QMouseEvent>
 #include "gallery.h"
 #include "model.h"
 #include "thumbs.h"
@@ -24,6 +25,7 @@ public:
   bool ready() const { return !image_.isNull(); }
   QString currentName() const { return items_.isEmpty() ? QString() : items_[index_].name; }
   void retranslate();
+  void finish();  // Closes the preview and emits closed().
 signals:
   void closed();
 protected:
@@ -34,7 +36,6 @@ protected:
 private:
   void step(int delta);
   void load();
-  void finish();
   QVector<MediaItem> items_;
   int index_ = 0, generation_ = 0;
   QImage image_;
@@ -85,6 +86,8 @@ protected:
   void wheelEvent(QWheelEvent *event) override;
   void scrollContentsBy(int, int) override;
   void mousePressEvent(QMouseEvent *event) override;
+  // Taken without acting: a double click on Delete must not also confirm it.
+  void mouseDoubleClickEvent(QMouseEvent *event) override { event->accept(); }
   void mouseMoveEvent(QMouseEvent *event) override;
   void mouseReleaseEvent(QMouseEvent *event) override;
   void enterEvent(QEnterEvent *) override;

@@ -718,10 +718,6 @@ private Q_SLOTS:
     ProgressWatch progress; vault_ops::encrypt(root);
     QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("incomplete"));
     QVERIFY(injected.load()); QCOMPARE(readAll(outside), outsideBytes);
-    if (phase.contains("publication") || phase == "before_source_claim" || phase == "before_claimed_unlink") {
-      QVERIFY(isFile(path::join(album, ".room237-vault-journal")));
-      QVERIFY(!readAll(path::join(album, ".room237-vault-journal")).isEmpty());
-    }
     access.setHook({}); vault::lock(root);
     bool retainedOriginal = false;
     QDirIterator files(base, QDir::Files | QDir::Hidden | QDir::NoSymLinks, QDirIterator::Subdirectories);
@@ -781,7 +777,7 @@ private Q_SLOTS:
       ProgressWatch progress; vault_ops::encrypt(root); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("incomplete")); QVERIFY(interrupted.load()); hook.setHook({});
     }
     QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
-    // Drop per-operation handles and resume from the sealed journal + authenticated staged ciphertext.
+    // Drop per-operation handles and resume from the authenticated staged ciphertext.
     { ProgressWatch progress; vault_ops::encrypt(root); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("encrypted")); QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error)); }
     QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
     album::renameAlbum(root, "Album", "Renamed");
@@ -972,11 +968,11 @@ private Q_SLOTS:
           (phase.contains("publication") && (encrypt ? !constants::isEncryptedName(path::fileName(target)) : path::fileName(target) != "original.png"))) return;
       interrupted = true; throw Checkpoint("Synthetic conversion phase death");
     });
-    { ProgressWatch progress; if (encrypt) vault_ops::encrypt(root); else vault_ops::decrypt(root); QCOMPARE(progress.wait({"encrypted", "decrypted", "incomplete"}), QString("incomplete")); }
+    // Past the removal of the last ciphertext nothing needs the keys: that removal of encryption ends there.
+    const bool settled = !encrypt && phase == "after_decrypt_source_removal";
+    { ProgressWatch progress; if (encrypt) vault_ops::encrypt(root); else vault_ops::decrypt(root); QCOMPARE(progress.wait({"encrypted", "decrypted", "incomplete"}), QString(settled ? "decrypted" : "incomplete")); }
     QVERIFY(interrupted.load()); QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000); access.setHook({});
-    if (phase == "before_private_publication" || phase == "before_source_claim" || phase == "before_claimed_unlink" || phase == "after_encrypt_metadata")
-      QVERIFY(isFile(path::join(root, ".room237-vault-journal")));
-    { ProgressWatch progress; if (encrypt) vault_ops::encrypt(root); else vault_ops::decrypt(root); QCOMPARE(progress.wait({"encrypted", "decrypted", "incomplete"}), QString(encrypt ? "encrypted" : "decrypted")); QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error)); }
+    if (!settled) { ProgressWatch progress; if (encrypt) vault_ops::encrypt(root); else vault_ops::decrypt(root); QCOMPARE(progress.wait({"encrypted", "decrypted", "incomplete"}), QString(encrypt ? "encrypted" : "decrypted")); QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error)); }
     QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
     if (encrypt) { ProgressWatch progress; vault_ops::decrypt(root); QCOMPARE(progress.wait({"decrypted", "incomplete"}), QString("decrypted")); }
     QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
@@ -1630,18 +1626,187 @@ private Q_SLOTS:
 #endif
   }
 
-  void corruptedConversionJournalIsRetained() {
+  void legacyConversionJournalIsDiscarded() {
     QTemporaryDir fixture;
     const QString root = real(fixture), original = image(root, "private.png", qRgb(9, 17, 25));
     const QByteArray bytes = readAll(original);
     vault::VaultFile file; file.id = "journal-retention"; file.salt = vault::randomBytes(32); file.state = "encrypting"; file.save(root);
     vault::Keys keys; keys.id = file.id; keys.master = vault::Secret(vault::randomBytes(32)); keys.rows = vault::derive(keys.master, "rows"); keys.names = vault::derive(keys.master, "names"); vault::unlock(root, keys);
-    const QByteArray damaged("incomplete-record\n");
-    const QString journal = write(root, ".room237-vault-journal", damaged);
-    { ProgressWatch progress; vault_ops::encrypt(root); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("incomplete")); }
+    const QString journal = write(root, ".room237-vault-journal", "incomplete-record\n");
+    { ProgressWatch progress; vault_ops::encrypt(root); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("encrypted")); QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error)); }
     QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
-    QCOMPARE(readAll(journal), damaged); QCOMPARE(readAll(original), bytes);
-    vault::lock(root);
+    QVERIFY(!entryExists(journal)); QVERIFY(!entryExists(original));
+    { ProgressWatch progress; vault_ops::decrypt(root); QCOMPARE(progress.wait({"decrypted", "incomplete"}), QString("decrypted")); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    QCOMPARE(readAll(original), bytes);
+  }
+
+  void nativeNameCharactersSurviveConversion() {
+#ifndef Q_OS_WIN
+    QTemporaryDir fixture; const QString root = real(fixture);
+    const QStringList names{"12:30 photo.png", "a\\b.png"};
+    std::vector<QByteArray> bytes;
+    for (int i = 0; i < names.size(); ++i) bytes.push_back(readAll(image(root, names[i], qRgb(30 + i, 60, 90))));
+    QVERIFY(validFileName(names[0])); QVERIFY(validFileName(names[1]));
+    vault::VaultFile file; file.id = "native-names"; file.salt = vault::randomBytes(32); file.state = "encrypting"; file.save(root);
+    vault::Keys keys; keys.id = file.id; keys.master = vault::Secret(vault::randomBytes(32)); keys.rows = vault::derive(keys.master, "rows"); keys.names = vault::derive(keys.master, "names"); vault::unlock(root, keys);
+    for (int pass = 0; pass < 2; ++pass) {
+      ProgressWatch progress; vault_ops::encrypt(root); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("encrypted")); QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error));
+      QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    }
+    for (const QString &name : names) QVERIFY(!entryExists(path::join(root, name)));
+    { ProgressWatch progress; vault_ops::decrypt(root); QCOMPARE(progress.wait({"decrypted", "incomplete"}), QString("decrypted")); QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error)); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    for (int i = 0; i < names.size(); ++i) QCOMPARE(readAll(path::join(root, names[i])), bytes[size_t(i)]);
+#else
+    QSKIP("':' and '\\' are not name characters on Windows");
+#endif
+  }
+
+  void computerBoundSlotsStayPerComputer() {
+    QTemporaryDir fixture; const QString root = real(fixture); image(root, "private.png", qRgb(3, 6, 9));
+    const auto testSlots = [&] { const auto file = vault::VaultFile::load(root); std::vector<vault::Slot> out; for (const auto &slot : file->keySlots) if (slot.kind == "test") out.push_back(slot); return out; };
+    const auto unlockOn = [&](const char *computer) {
+      qputenv("ROOM237_TEST_DEVICE", computer); vault_ops::lock(root);
+      ProgressWatch progress; vault_ops::unlock(root, "long password", "test", {}, {}, {});
+      QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("encrypted"));
+      QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    };
+    qputenv("ROOM237_TEST_DEVICE", "computer-a");
+    { ProgressWatch progress; vault_ops::setup(root, "long password", {"test"}, {}, {}, {}); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("encrypted")); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    QCOMPARE(testSlots().size(), size_t(1));
+    const QString tagA = testSlots().front().params.value("device").toString(); QVERIFY(!tagA.isEmpty());
+    // Another computer has no slot yet and asks the one there is; enrolling there keeps it, and again replaces its own.
+    unlockOn("computer-b");
+    vault_ops::addFactor(root, "test", {}, {}); QCOMPARE(testSlots().size(), size_t(2));
+    vault_ops::addFactor(root, "test", {}, {}); QCOMPARE(testSlots().size(), size_t(2));
+    QString tagB; for (const auto &slot : testSlots()) if (slot.params.value("device").toString() != tagA) tagB = slot.params.value("device").toString();
+    QVERIFY(!tagB.isEmpty() && tagB != tagA);
+    QCOMPARE(vault_ops::status(root).value("factors").toArray().size(), 1);
+    // Each computer asks its own slot: with A's broken, B still opens and A does not.
+    { auto file = *vault::VaultFile::load(root); for (auto &slot : file.keySlots) if (slot.params.value("device").toString() == tagA) slot.params.insert("seed", QString::fromLatin1(vault::randomBytes(32).toBase64())); file.save(root); }
+    unlockOn("computer-b");
+    qputenv("ROOM237_TEST_DEVICE", "computer-a"); vault_ops::lock(root);
+    QVERIFY_THROWS_EXCEPTION(Error, vault_ops::unlock(root, "long password", "test", {}, {}, {}));
+    qunsetenv("ROOM237_TEST_DEVICE");
+  }
+
+  void sameNameSizeAndTimeIsNotTakenForTheSealedCopy() {
+    QTemporaryDir fixture; const QString root = real(fixture);
+    const QByteArray first(4096, 'x'), second(4096, 'y');
+    const QDateTime when = QDateTime::fromSecsSinceEpoch(1700000000);
+    const auto place = [&](const QByteArray &bytes) {
+      QFile file(write(root, "same.png", bytes)); QVERIFY(file.open(QIODevice::ReadWrite)); QVERIFY(file.setFileTime(when, QFileDevice::FileModificationTime));
+    };
+    place(first);
+    { ProgressWatch progress; vault_ops::setup(root, "long password", {"test"}, {}, {}, {}); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("encrypted")); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    QVERIFY(!entryExists(path::join(root, "same.png")));
+    // Another file under the same name, size and time is not the sealed one: it is encrypted beside it, not deleted.
+    place(second);
+    { ProgressWatch progress; vault_ops::encrypt(root); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("encrypted")); QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error)); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    { ProgressWatch progress; vault_ops::decrypt(root); QCOMPARE(progress.wait({"decrypted", "incomplete"}), QString("decrypted")); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    QSet<QByteArray> contents; for (const QString &name : listDir(root)) if (name.startsWith("same")) contents.insert(readAll(path::join(root, name)));
+    QCOMPARE(contents, (QSet<QByteArray>{first, second}));
+  }
+
+  void claimedCiphertextWithoutItsCopyGoesBack() {
+    QTemporaryDir fixture; const QString root = real(fixture);
+    const QString original = image(root, "private.png", qRgb(11, 22, 33)); const auto bytes = readAll(original);
+    { ProgressWatch progress; vault_ops::setup(root, "long password", {"test"}, {}, {}, {}); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("encrypted")); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    {
+      FileAccess access(vault::keysFor(root)->filesystem);
+      access.setHook([](const QString &phase, const QString &, const QString &) { if (phase == "before_claimed_unlink") throw Checkpoint("Synthetic interrupted removal"); });
+      ProgressWatch progress; vault_ops::decrypt(root); QCOMPARE(progress.wait({"decrypted", "incomplete"}), QString("incomplete"));
+      QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+      access.setHook({});
+    }
+    // The restored copy disappears before the next pass: the claimed ciphertext is the only copy and goes back.
+    QVERIFY(QFile::remove(original));
+    { ProgressWatch progress; vault_ops::decrypt(root); QCOMPARE(progress.wait({"decrypted", "incomplete"}), QString("decrypted")); QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error)); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    QCOMPARE(readAll(original), bytes);
+    for (const QString &name : listDir(root)) QVERIFY2(!name.startsWith(".room237-vault-claim-"), qPrintable(name));
+  }
+
+  void leftoverCiphertextIsRestoredBeforeTheKeysGo() {
+    QTemporaryDir fixture; const QString root = real(fixture);
+    const QString original = image(root, "private.png", qRgb(44, 55, 66)); const auto bytes = readAll(original);
+    { ProgressWatch progress; vault_ops::setup(root, "long password", {"test"}, {}, {}, {}); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("encrypted")); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    QString sealed; for (const QString &name : listDir(root)) if (constants::isEncryptedName(name) && isFile(path::join(root, name))) sealed = name;
+    QVERIFY(!sealed.isEmpty());
+    // A quarantined copy comes back in place; a damaged one keeps the vault and its keys.
+    const QString parked = path::join(root, ".room237-orphan-delete-test"); createDir(parked);
+    QVERIFY(QFile::copy(path::join(root, sealed), path::join(parked, sealed)));
+    const QString damaged = write(parked, "damaged.r237", readAll(path::join(root, sealed)).left(100));
+    // Partial ciphertext of an encryption that never published: its original never left.
+    const QString staging = path::join(root, ".room237-vault-tmp-encrypt-test-partial"); createDir(staging);
+    QFile::setPermissions(staging, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    const QString partial = write(staging, "data", readAll(path::join(root, sealed)).left(200));
+    { ProgressWatch progress; vault_ops::decrypt(root); QCOMPARE(progress.wait({"decrypted", "incomplete"}), QString("incomplete")); QVERIFY(progress.error.contains("damaged.r237")); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    QVERIFY(exists(path::join(root, vault::kVaultFile))); QVERIFY(bool(vault::keysFor(root)));
+    QCOMPARE(readAll(path::join(parked, "private.png")), bytes); QVERIFY(!entryExists(path::join(parked, sealed)));
+    QVERIFY(!entryExists(partial)); QCOMPARE(readAll(original), bytes);
+    QVERIFY(QFile::remove(damaged));
+    { ProgressWatch progress; vault_ops::decrypt(root); QCOMPARE(progress.wait({"decrypted", "incomplete"}), QString("decrypted")); QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error)); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    QVERIFY(!exists(path::join(root, vault::kVaultFile)));
+  }
+
+  void lockDuringAPassWaitsForItsEnd() {
+    QTemporaryDir fixture; const QString root = real(fixture);
+    std::vector<QByteArray> bytes;
+    for (int i = 0; i < 6; ++i) bytes.push_back(readAll(image(root, QString("p%1.png").arg(i), qRgb(10 * i, 3, 7))));
+    { ProgressWatch progress; vault_ops::setup(root, "long password", {"test"}, {}, {}, {}); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("encrypted")); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    std::atomic<bool> locked = false;
+    FileAccess access(vault::keysFor(root)->filesystem);
+    access.setHook([&](const QString &phase, const QString &, const QString &) {
+      if (phase == "before_source_open" && !locked.exchange(true)) vault_ops::lock(root);
+    });
+    { ProgressWatch progress; vault_ops::decrypt(root); QCOMPARE(progress.wait({"decrypted", "incomplete"}), QString("decrypted")); QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error)); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    access.setHook({});
+    QVERIFY(locked.load()); QVERIFY(!vault::keysFor(root)); QVERIFY(!exists(path::join(root, vault::kVaultFile)));
+    for (int i = 0; i < 6; ++i) QCOMPARE(readAll(path::join(root, QString("p%1.png").arg(i))), bytes[size_t(i)]);
+  }
+
+  void halfDecryptedRootFromAnEarlierReleaseFinishes() {
+    QTemporaryDir fixture; const QString root = real(fixture);
+    std::vector<QByteArray> bytes;
+    for (int i = 0; i < 3; ++i) bytes.push_back(readAll(image(root, QString("p%1.png").arg(i), qRgb(5, 20 * i, 9))));
+    { ProgressWatch progress; vault_ops::setup(root, "long password", {"test"}, {}, {}, {}); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("encrypted")); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    {
+      FileAccess access(vault::keysFor(root)->filesystem); std::mutex mutex; QString stuck;
+      access.setHook([&](const QString &phase, const QString &source, const QString &) {
+        if (phase != "before_claimed_unlink") return;
+        std::lock_guard lock(mutex);
+        if (stuck.isEmpty()) stuck = source;
+        if (source == stuck) throw Checkpoint("Synthetic interrupted removal");
+      });
+      ProgressWatch progress; vault_ops::decrypt(root); QCOMPARE(progress.wait({"decrypted", "incomplete"}), QString("incomplete"));
+      QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+      access.setHook({});
+    }
+    // An earlier release's journal, and a claim its recovery cannot settle: the ciphertext is in the album too.
+    write(root, ".room237-vault-journal", "damaged-record\n");
+    QString claim; for (const QString &name : listDir(root)) if (name.startsWith(".room237-vault-claim-")) claim = name;
+    QVERIFY(!claim.isEmpty());
+    const QString id = claim.mid(QString(".room237-vault-claim-").size());
+    QVERIFY(QFile::copy(path::join(path::join(root, claim), "sealed"), path::join(root, id)));
+    vault_ops::lock(root);
+    { ProgressWatch progress; vault_ops::unlock(root, "long password", "test", {}, {}, {}); QCOMPARE(progress.wait({"decrypted", "incomplete"}), QString("decrypted")); QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error)); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    QVERIFY(!exists(path::join(root, vault::kVaultFile)));
+    for (int i = 0; i < 3; ++i) QCOMPARE(readAll(path::join(root, QString("p%1.png").arg(i))), bytes[size_t(i)]);
+    for (const QString &name : listDir(root)) QVERIFY2(!constants::isEncryptedName(name), qPrintable(name));
   }
 
   void unlockResumesInterruptedRemoval() {

@@ -114,6 +114,11 @@ GalleryView::GalleryView(GalleryModel *model, ThumbPipeline *pipeline, QWidget *
     selected_.clear();
     excluded_.clear();
     hovered_ = confirm_ = -1;
+    // Indices of another album mean other photos: Enter would open one the view no longer shows.
+    if (const QString shown = model_->root + QLatin1Char('\n') + model_->album; shown != shownAlbum_) {
+      shownAlbum_ = shown;
+      focus_ = anchor_ = -1;
+    }
     springs_.clear();
     hoverHit_ = HitNone;
     relayout();
@@ -1114,7 +1119,8 @@ void GalleryView::mousePressEvent(QMouseEvent *event) {
   if (confirm_ >= 0 && confirm_ != pressIndex_) confirm_ = -1;
   setTileTarget(pressIndex_, 0.98);
   const auto mods = event->modifiers();
-  if (mods & Qt::ControlModifier) {  // Qt maps Cmd to Control on macOS.
+  // Cmd arrives as Control on macOS and the Control key as Meta; both select, like Ctrl on other systems.
+  if (mods & (Qt::ControlModifier | Qt::MetaModifier)) {
     toggleIndex(pressIndex_);
     pressHandled_ = true;
   } else if (mods & Qt::ShiftModifier) {
@@ -1169,23 +1175,21 @@ void GalleryView::mouseReleaseEvent(QMouseEvent *event) {
   if (pressIndex_ >= 0) setTileTarget(pressIndex_, 1);
   if (hoverHit_ != HitNone) hitSpring_.target = 1;
   if (blocked_) return;
+  // A plain click opens the photo; selecting takes Cmd/Ctrl or Shift.
   if (event->button() == Qt::LeftButton && pressIndex_ >= 0 && !pressHandled_ && pressIndex_ == indexAt(event->pos())) {
-    focus_ = anchor_ = pressIndex_;
-    all_ = false;
-    excluded_.clear();
-    selected_ = {pressIndex_};
-    viewport()->update();
-    emit selectionChanged();
+    const int index = pressIndex_;
+    pressIndex_ = -1;
+    focus_ = anchor_ = index;
+    viewport()->update(tileRect(index));
+    emit openRequested(index);
+    return;
   }
   pressIndex_ = -1;
 }
 void GalleryView::mouseDoubleClickEvent(QMouseEvent *event) {
-  if (blocked_ || event->button() != Qt::LeftButton || event->modifiers() != Qt::NoModifier) return;
-  const int index = indexAt(event->pos());
-  if (index < 0 || isLeaving(index) || hitAt(index, event->pos()) != HitNone) return;
-  pressIndex_ = -1;
-  focus_ = index;
-  emit openRequested(index);
+  // The first click already opened the photo. The second one is taken here: passed on, it would reach the window,
+  // whose header zooms on a double click.
+  event->accept();
 }
 void GalleryView::enterEvent(QEnterEvent *event) {
   QAbstractScrollArea::enterEvent(event);

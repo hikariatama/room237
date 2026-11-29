@@ -236,6 +236,8 @@ void writeStream(const Keys &keys, QIODevice &input, quint64 size, const QString
 }
 }  // namespace
 
+void setModificationTime(const QString &p, qint64 mtimeNs) { setMtime(p, mtimeNs); }
+
 Secret::~Secret() { wipe(); }
 void Secret::wipe() {
   if (!bytes_.isEmpty() && !bytes_.isDetached()) {

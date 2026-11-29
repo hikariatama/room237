@@ -160,6 +160,7 @@ private:
   GalleryModel *model_;
   ThumbPipeline *pipeline_;
   int columns_ = 7, focus_ = -1, anchor_ = -1, pressIndex_ = -1, hovered_ = -1, confirm_ = -1;
+  QString shownAlbum_;  // Root and album the focus and anchor belong to.
   Layout layout_ = Grid;
   QPoint pressPos_;
   bool pressHandled_ = false;

@@ -1,5 +1,6 @@
 #pragma once
 // Album tree: drawn rows over the core's flat album list, with drag and drop in both directions.
+#include <QMouseEvent>
 #include "accessibility.h"
 #include "model.h"
 #include "widgets.h"
@@ -42,6 +43,8 @@ protected:
   void paintEvent(QPaintEvent *event) override;
   void resizeEvent(QResizeEvent *event) override;
   void mousePressEvent(QMouseEvent *event) override;
+  // The second click of a quick pair is a click too; ignored, it would reach the window.
+  void mouseDoubleClickEvent(QMouseEvent *event) override { mousePressEvent(event); event->accept(); }
   void mouseMoveEvent(QMouseEvent *event) override;
   void mouseReleaseEvent(QMouseEvent *event) override;
   void leaveEvent(QEvent *event) override;

@@ -172,6 +172,18 @@ QPixmap frosted(QImage image, const QSize &size, qreal ratio, int radius) {
   out.setDevicePixelRatio(ratio);
   return out;
 }
+QImage blurred(QImage image, qreal radius) {
+  if (image.isNull() || radius <= 0) return image;
+  const QSize size = image.size();
+  const int factor = radius >= 8 ? 4 : 2;
+  image = image.scaled(QSize(qMax(4, size.width() / factor), qMax(4, size.height() / factor)), Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGB32);
+  const int box = qMax(1, qRound(radius / factor * 1.88 / 2));
+  for (int pass = 0; pass < 3; pass++) {
+    boxPass(image, box, false);
+    boxPass(image, box, true);
+  }
+  return image.scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+}
 QEasingCurve bezier(qreal x1, qreal y1, qreal x2, qreal y2) {
   QEasingCurve curve(QEasingCurve::BezierSpline);
   curve.addCubicBezierSegment(QPointF(x1, y1), QPointF(x2, y2), QPointF(1, 1));

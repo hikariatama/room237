@@ -5,7 +5,13 @@
 #include "platform.h"
 #include "qatrace.h"
 #include "qa_fence.h"
+#include <QAbstractButton>
+#include <QAbstractScrollArea>
+#include <QAbstractSlider>
 #include <QAbstractSpinBox>
+#include <QComboBox>
+#include <QLineEdit>
+#include <QStyleHints>
 #include <QAccessible>
 #include <QAction>
 #include <QDateTime>
@@ -2021,6 +2027,7 @@ SettingsCallbacks MainWindow::settingsCallbacks() {
   };
   c.encryptRoot = [this] { startHardeningSetup(); };
   c.decryptRoot = [this] { removeEncryption(); };
+  c.resumeEncryption = [this] { resumeEncryption(); };
   c.replaceFactor = [this] { replaceFactor(); };
   return c;
 }
@@ -2165,17 +2172,42 @@ void MainWindow::setDebuggerVisible(bool visible) {
     if (visible) debugger_->raise();
   }
 }
-void MainWindow::mousePressEvent(QMouseEvent *event) {
-  // Empty space in the header moves the window, the standard behaviour of a unified title bar.
-  if (event->button() == Qt::LeftButton && event->position().y() < qMax(36, Platform::titleBarInset()) + 28 && windowHandle()) {
-    windowHandle()->startSystemMove();
-    return;
+// The title bar is the top strip wherever nothing that takes a click lies under the pointer, in every state of the
+// window: the lock and processing screens, the viewer and dialogs included.
+bool MainWindow::titleDragAt(const QPoint &pos) const {
+  if (pos.y() < 0 || pos.y() >= Platform::titleBand() || isFullScreen()) return false;
+  for (QWidget *w = childAt(pos); w && w != this; w = w->parentWidget()) {
+    // Disabled controls count too: a missed click on one must not move or zoom the window.
+    if (w == sidebarHandle_ || qobject_cast<QAbstractButton *>(w) || qobject_cast<QLineEdit *>(w) || qobject_cast<QAbstractSpinBox *>(w) ||
+        qobject_cast<QAbstractScrollArea *>(w) || qobject_cast<QAbstractSlider *>(w) || qobject_cast<QComboBox *>(w) ||
+        qobject_cast<NumberSlider *>(w) || qobject_cast<Segmented *>(w) || qobject_cast<DateTimePicker *>(w))
+      return false;
+    if (auto *popover = qobject_cast<Popover *>(w); popover && popover->panelRect().contains(popover->mapFrom(this, pos))) return false;
+    if (w == viewer_ && viewer_->zoom() > 1.001) return false;  // A zoomed photo reaches into the strip and pans.
   }
-  QMainWindow::mousePressEvent(event);
+  return true;
 }
+// Seen by the application filter before any widget: the screens covering the window take every press themselves.
+bool MainWindow::handleTitlePress(QMouseEvent *event) {
+  if (event->button() != Qt::LeftButton || !windowHandle() || !titleDragAt(mapFromGlobal(event->globalPosition().toPoint()))) {
+    if (event->type() == QEvent::MouseButtonPress) titlePressStamp_ = 0;
+    return false;
+  }
+  if (event->type() == QEvent::MouseButtonDblClick) {
+    // Only a double click whose first press was on the title bar too.
+    const bool sequence = titlePressStamp_ && event->timestamp() - titlePressStamp_ <= quint64(QGuiApplication::styleHints()->mouseDoubleClickInterval());
+    titlePressStamp_ = 0;
+    if (sequence) Platform::titleBarDoubleClick(this);
+    return sequence;
+  }
+  titlePressStamp_ = event->timestamp();
+  windowHandle()->startSystemMove();
+  return true;
+}
+void MainWindow::mousePressEvent(QMouseEvent *event) { QMainWindow::mousePressEvent(event); }
 void MainWindow::mouseDoubleClickEvent(QMouseEvent *event) {
-  if (event->position().y() < qMax(36, Platform::titleBarInset()) + 28) isMaximized() ? showNormal() : showMaximized();
-  else QMainWindow::mouseDoubleClickEvent(event);
+  // A double click that no widget took is not on the title bar: the application filter has seen those.
+  event->accept();
 }
 void MainWindow::resizeEvent(QResizeEvent *event) {
   QMainWindow::resizeEvent(event);
@@ -2219,6 +2251,7 @@ void MainWindow::changeEvent(QEvent *event) {
 }
 bool MainWindow::eventFilter(QObject *object, QEvent *event) {
   if (object == sidebarHandle_) {
+    if (event->type() == QEvent::MouseButtonDblClick) return true;
     if (event->type() == QEvent::MouseButtonPress) {
       resizingSidebar_ = true;
       return true;
@@ -2238,6 +2271,9 @@ bool MainWindow::eventFilter(QObject *object, QEvent *event) {
     return false;
   }
   if ((lockscreenEnabled_ || inProtectedRoot()) && !locked_ && (event->type() == QEvent::MouseMove || event->type() == QEvent::KeyPress || event->type() == QEvent::MouseButtonPress)) inactivity_.start();
+  if ((event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick) && object->isWidgetType() &&
+      static_cast<QWidget *>(object)->window() == this && Platform::titleBand() > 0)
+    return handleTitlePress(static_cast<QMouseEvent *>(event));
   if (event->type() != QEvent::KeyPress || !object->isWidgetType()) return QMainWindow::eventFilter(object, event);
   auto *key = static_cast<QKeyEvent *>(event);
   auto *widget = static_cast<QWidget *>(object);
@@ -2389,6 +2425,16 @@ void MainWindow::startHardeningSetup() {
   setup->setObjectName(QStringLiteral("hardeningSetup"));
   openCentered(setup);
 }
+// An encryption pass that stopped (an error, a quit) continues; from a removal halfway, the root goes back to encrypted.
+void MainWindow::resumeEncryption() {
+  const QString root = vaultRoot_;
+  if (root.isEmpty()) return;
+  core_.call(QStringLiteral("vault_encrypt"), {{QStringLiteral("root"), root}}, [this](const QJsonValue &, const QString &error) {
+    if (!error.isEmpty()) return showToast(1, error);
+    if (vaultToast_) toasts_->dismiss(vaultToast_);
+    vaultToast_ = toasts_->show(ToastHost::Loading, t("security.toast.encrypting"));
+  });
+}
 void MainWindow::removeEncryption() {
   const QString root = vaultRoot_;
   if (root.isEmpty()) return;
@@ -2408,6 +2454,14 @@ void MainWindow::replaceFactor() {
 void MainWindow::onVaultProgress(const QJsonObject &o) {
   const QString root = o.value(QLatin1String("root")).toString(), phase = o.value(QLatin1String("phase")).toString();
   const int done = o.value(QLatin1String("done")).toInt(), total = o.value(QLatin1String("total")).toInt();
+  // Locked during the removal of its encryption, the root finished it behind the unlock screen: it opens as a plain
+  // root, its password no longer exists.
+  if (phase == QLatin1String("decrypted") && vaultScreen_->isVisible() && vaultScreen_->root() == root) {
+    vaultScreen_->hide();
+    allowOpen_ = true;
+    openRoot(root);
+    return;
+  }
   if (root != model_.root) return;
   const bool running = phase == QLatin1String("encrypting") || phase == QLatin1String("decrypting");
   if (running) {

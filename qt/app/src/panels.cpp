@@ -519,8 +519,11 @@ AdvancedDialog::AdvancedDialog(QWidget *host, CoreClient *core, SettingsCallback
   layout->addLayout(foot);
   setPanelSize({qMin(736, host->width() * 92 / 100), qMin(640, host->height() * 85 / 100)});
   connect(cancel, &QAbstractButton::clicked, this, &Popover::animateClose);
-  connect(save_, &QAbstractButton::clicked, this, [this] {
-    core_->call(QStringLiteral("update_settings"), {{QStringLiteral("settings"), settings_}}, [this](const QJsonValue &value, const QString &error) {
+  // Replies wait behind the core's other work; the dialog may be closed and deleted by then.
+  QPointer<AdvancedDialog> self(this);
+  connect(save_, &QAbstractButton::clicked, this, [this, self] {
+    core_->call(QStringLiteral("update_settings"), {{QStringLiteral("settings"), settings_}}, [this, self](const QJsonValue &value, const QString &error) {
+      if (!self) return;
       if (!error.isEmpty()) {
         notify_(1, t("advanced.saveError") + QStringLiteral(": ") + error);
         return;
@@ -530,8 +533,9 @@ AdvancedDialog::AdvancedDialog(QWidget *host, CoreClient *core, SettingsCallback
       animateClose();
     });
   });
-  connect(resetAll, &QAbstractButton::clicked, this, [this] {
-    core_->call(QStringLiteral("reset_settings"), {}, [this](const QJsonValue &value, const QString &error) {
+  connect(resetAll, &QAbstractButton::clicked, this, [this, self] {
+    core_->call(QStringLiteral("reset_settings"), {}, [this, self](const QJsonValue &value, const QString &error) {
+      if (!self) return;
       if (!error.isEmpty()) return notify_(1, error);
       notify_(0, t("advanced.resetDefaults"));
       applied_(value.toObject());
@@ -540,9 +544,11 @@ AdvancedDialog::AdvancedDialog(QWidget *host, CoreClient *core, SettingsCallback
     });
   });
   connect(this, &Popover::closed, this, &QObject::deleteLater);
-  core_->call(QStringLiteral("native_default_settings"), {}, [this](const QJsonValue &defaults, const QString &) {
+  core_->call(QStringLiteral("native_default_settings"), {}, [this, self](const QJsonValue &defaults, const QString &) {
+    if (!self) return;
     defaults_ = defaults.toObject();
-    core_->call(QStringLiteral("get_settings"), {}, [this](const QJsonValue &value, const QString &) {
+    core_->call(QStringLiteral("get_settings"), {}, [this, self](const QJsonValue &value, const QString &) {
+      if (!self) return;
       settings_ = original_ = value.toObject();
       buildNavigation();
       showSection(QStringLiteral("privacy"));
@@ -755,8 +761,16 @@ void AdvancedDialog::showSection(const QString &key) {
         action(t("advanced.hardening.newFactor"), TextButton::Outline, "fingerprint", app_.replaceFactor);
         action(t("advanced.hardening.decrypt"), TextButton::Danger, "lock-open", app_.decryptRoot);
       } else {
-        helper = state == QLatin1String("decrypting") ? t("advanced.hardening.decrypting") : t("advanced.hardening.encrypting");
-        if (state == QLatin1String("decrypting")) action(t("advanced.hardening.decrypt"), TextButton::Danger, "lock-open", app_.decryptRoot);
+        // A pass halfway either way: it continues, or the root goes back the way it came.
+        if (state == QLatin1String("decrypting")) {
+          helper = t("advanced.hardening.decrypting");
+          action(t("advanced.hardening.resumeDecrypt"), TextButton::Danger, "lock-open", app_.decryptRoot);
+          action(t("advanced.hardening.reencrypt"), TextButton::Outline, "lock", app_.resumeEncryption);
+        } else {
+          helper = t("advanced.hardening.encrypting");
+          action(t("advanced.hardening.resumeEncrypt"), TextButton::Primary, "lock", app_.resumeEncryption);
+          action(t("advanced.hardening.decrypt"), TextButton::Danger, "lock-open", app_.decryptRoot);
+        }
       }
       row->addStretch();
       add(this->row(t("advanced.hardening.root"), helper, actions, "", ""));

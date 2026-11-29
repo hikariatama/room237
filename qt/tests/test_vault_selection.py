@@ -67,12 +67,15 @@ def main():
             time.sleep(.3)
             rect = app.op('tile_rect', index=0)
             at = dict(x=rect['x'] + rect['w']//2, y=rect['y'] + rect['h']//2)
-            app.op('pointer', action='press', **at)
-            app.op('pointer', action='release', **at)
+            # Cmd/Ctrl+click selects; a plain click opens.
+            app.op('pointer', action='press', modifiers=['ctrl'], **at)
+            app.op('pointer', action='release', modifiers=['ctrl'], **at)
             assert app.op('selection')['count'] == 1
             assert not app.op('viewer_state')['open']
-            app.op('pointer', action='doubleclick', **at)
+            app.op('pointer', action='press', **at)
+            app.op('pointer', action='release', **at)
             wait(lambda: app.op('viewer_state')['open'])
+            assert app.op('selection')['count'] == 1
             app.op('viewer_close')
             app.wait_idle(timeout=60)
             print('Opening Favorites', flush=True)
@@ -87,7 +90,7 @@ def main():
                 assert hashlib.sha256((root / 'C' / name).read_bytes()).hexdigest() == expected[source, name]
             assert hashlib.sha256((root / 'A' / 'shared.png').read_bytes()).hexdigest() == expected['A', 'shared.png']
             assert hashlib.sha256((root / 'C' / 'keep.png').read_bytes()).hexdigest() == expected['C', 'keep.png']
-            print('PASS: single selection, double open, mixed Favorites move, unselected originals preserved')
+            print('PASS: modified-click selection, click open, mixed Favorites move, unselected originals preserved')
         except Exception:
             print((base / 'app.log').read_text(errors='replace')[-5000:], file=sys.stderr)
             raise

@@ -16,4 +16,6 @@ std::unique_ptr<QIODevice> open(const QString &path);
 QString exportCopy(const QString &path, const QString &originalName, QString *error = nullptr);
 // Removes every decrypted copy; called when the room locks and when the app quits.
 void clearExports();
+// Removes export folders that a run ending without clearExports() (a crash, a forced quit) left behind.
+void removeStaleExports();
 }  // namespace SecureMedia

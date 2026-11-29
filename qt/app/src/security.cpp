@@ -340,6 +340,7 @@ void HardeningSetup::check() {
     return;
   }
   recoveryKey_.fill(QLatin1Char('0'));
+  setPinned(false);
   animateClose();
 }
 void HardeningSetup::submit() {
@@ -362,18 +363,31 @@ void HardeningSetup::submit() {
   // Once the core sets the root up, its recovery key is shown here: nothing closes the dialog before that.
   cancel_->setEnabled(false);
   setDismissOnEscape(false);
+  // Losing focus to a system prompt, locking or processing closes other dialogs; this one stays.
+  setPinned(true);
   touch_->setVisible(kinds.contains(QStringLiteral("fido2")));
   fit();
   const QJsonObject params{{QStringLiteral("root"), root_}, {QStringLiteral("password"), password}, {QStringLiteral("factors"), QJsonArray::fromStringList(kinds)}, {QStringLiteral("decoyPassword"), decoy_ ? decoy_->text() : QString()}, {QStringLiteral("reason"), t("security.prompt.setup")}, {QStringLiteral("pin"), pin_->text()}};
   QPointer<HardeningSetup> self(this);
-  core_->call(QStringLiteral("vault_setup"), params, [self](const QJsonValue &value, const QString &error) {
-    if (!self) return;
+  QPointer<QWidget> host(parentWidget());
+  core_->call(QStringLiteral("vault_setup"), params, [self, host, core = core_, root = root_, started = started_](const QJsonValue &value, const QString &error) {
+    if (!self) {
+      // The root is encrypted either way; its recovery key exists only in this reply.
+      if (!error.isEmpty() || !host) return;
+      auto *again = new HardeningSetup(host, core, root, false, {});
+      again->setObjectName(QStringLiteral("hardeningSetup"));
+      again->presentRecoveryKey(value.toObject().value(QLatin1String("recoveryKey")).toString());
+      openCentered(again);
+      if (started) started();
+      return;
+    }
     self->encrypt_->setBusy(false);
     self->encrypt_->setEnabled(true);
     self->touch_->hide();
     if (!error.isEmpty()) {
       self->cancel_->setEnabled(true);
       self->setDismissOnEscape(true);
+      self->setPinned(false);
       // A security key with a PIN asks for it; the field appears now.
       if (error.contains(QLatin1String("needs its PIN")) && !self->fidoPin_) {
         self->fidoPin_ = true;
@@ -389,6 +403,12 @@ void HardeningSetup::submit() {
     self->showRecoveryKey(value.toObject().value(QLatin1String("recoveryKey")).toString());
     if (self->started_) self->started_();
   });
+}
+void HardeningSetup::presentRecoveryKey(const QString &key) {
+  cancel_->setEnabled(false);
+  setDismissOnEscape(false);
+  setPinned(true);
+  showRecoveryKey(key);
 }
 void HardeningSetup::showRecoveryKey(const QString &key) {
   recoveryKey_ = key;

@@ -1,6 +1,7 @@
 #include "widgets.h"
 #include "qatrace.h"
 #include "i18n.h"
+#include "platform.h"
 #include <QApplication>
 #include <QAccessible>
 #include <QKeyEvent>
@@ -695,13 +696,17 @@ void Popover::closeNow() {
   emit closed();
 }
 void Popover::closeAll(QWidget *host) {
-  for (Popover *popover : host->findChildren<Popover *>(Qt::FindDirectChildrenOnly)) popover->closeNow();
+  for (Popover *popover : host->findChildren<Popover *>(Qt::FindDirectChildrenOnly))
+    if (!popover->pinned_) popover->closeNow();
 }
 bool Popover::eventFilter(QObject *object, QEvent *event) {
-  if (event->type() == QEvent::MouseButtonPress && dismissOnOutside_ && object->isWidgetType()) {
+  // The second press of a double click comes as MouseButtonDblClick; outside the panel it is a press like the first.
+  if ((event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick) && dismissOnOutside_ && object->isWidgetType()) {
     auto *mouse = static_cast<QMouseEvent *>(event);
     const QPoint p = mapFromGlobal(mouse->globalPosition().toPoint());
     if (!panel_.contains(p)) {
+      // The title bar moves the window and keeps a dialog open; the window starts the move.
+      if (dim_ && mouse->button() == Qt::LeftButton && mapTo(window(), p).y() < Platform::titleBand()) return false;
       // A side panel keeps its parent; a press on a panel stacked above this one is not outside.
       for (Popover *other : parentWidget()->findChildren<Popover *>(Qt::FindDirectChildrenOnly)) {
         if (other != this && other->isOpen() && other->parentPopover_ == this && other->panel_.contains(p)) return false;
@@ -727,6 +732,8 @@ bool Popover::eventFilter(QObject *object, QEvent *event) {
     }
   } else if (event->type() == QEvent::KeyPress) {
     auto *key = static_cast<QKeyEvent *>(event);
+    // While the panel opens its controls have no focus yet; keys would act on what lies under it.
+    if (key->key() != Qt::Key_Escape && !frame_.isNull() && !closing_ && object->isWidgetType() && !isAncestorOf(static_cast<QWidget *>(object))) return true;
     if (key->key() == Qt::Key_Escape) {
       for (Popover *other : parentWidget()->findChildren<Popover *>(Qt::FindDirectChildrenOnly))
         if (other != this && other->isOpen() && other->parentPopover_ == this) return false;
@@ -1004,9 +1011,25 @@ bool Menu::eventFilter(QObject *object, QEvent *event) {
   }
   return Popover::eventFilter(object, event);
 }
+namespace {
+class ToastActionHit : public QWidget {
+public:
+  explicit ToastActionHit(QWidget *parent) : QWidget(parent) {
+    setAttribute(Qt::WA_NoSystemBackground);
+    setCursor(Qt::PointingHandCursor);
+  }
+  std::function<void()> action;
+protected:
+  void mousePressEvent(QMouseEvent *event) override {
+    event->accept();
+    // The action may remove its toast, and with it this target's action.
+    if (const auto run = action) run();
+  }
+  void mouseDoubleClickEvent(QMouseEvent *event) override { event->accept(); }
+};
+}  // namespace
 ToastHost::ToastHost(QWidget *window) : QWidget(window) {
-  setAttribute(Qt::WA_TransparentForMouseEvents, false);
-  setMouseTracking(true);
+  setAttribute(Qt::WA_TransparentForMouseEvents);
   setAttribute(Qt::WA_NoSystemBackground);
   hide();
   spin_.setStartValue(0.0);
@@ -1082,13 +1105,14 @@ void ToastHost::dismiss(int id) {
 #endif
   Toast *toast = find(id);
   if (!toast || toast->leaving) return;
+  // Without motion the animation would finish inside start() and remove the toast under this pointer.
+  if (!Theme::motion(200)) return remove(id);
   toast->leaving = true;
   toast->animation->stop();
   toast->animation->setDuration(Theme::motion(200));
   toast->animation->setStartValue(toast->appear);
   toast->animation->setEndValue(0.0);
   toast->animation->start();
-  if (!toast->animation->duration()) remove(id);
 }
 void ToastHost::remove(int id) {
   for (int i = 0; i < toasts_.size(); i++) {
@@ -1148,12 +1172,9 @@ void ToastHost::relayout() {
   if (!spinning) spin_.stop();
   if (toasts_.isEmpty() || privacy_) {
     hide();
+    placeHits();
     return;
   }
-  // Only an action takes clicks; elsewhere the gallery under the toasts stays reachable.
-  bool actions = false;
-  for (const Toast &toast : toasts_) actions |= bool(toast.action);
-  setAttribute(Qt::WA_TransparentForMouseEvents, !actions);
   // New places in the stack; toasts already there slide from where they are now.
   const int count = int(toasts_.size());
   bool moving = false;
@@ -1245,19 +1266,28 @@ void ToastHost::paintEvent(QPaintEvent *) {
     }
     p.restore();
   }
+  // The action rects are known once painted; moving widgets belongs outside the paint.
+  QMetaObject::invokeMethod(this, &ToastHost::placeHits, Qt::QueuedConnection);
 }
-void ToastHost::mouseMoveEvent(QMouseEvent *event) {
-  bool overAction = false;
-  for (const Toast &toast : toasts_) overAction |= toast.action && toast.actionRect.contains(event->position().toPoint());
-  setCursor(overAction ? Qt::PointingHandCursor : Qt::ArrowCursor);
-}
-void ToastHost::mousePressEvent(QMouseEvent *event) {
-  for (const Toast &toast : toasts_) {
-    if (toast.action && toast.actionRect.contains(event->position().toPoint())) {
-      const auto action = toast.action;
-      action();
-      return;
+void ToastHost::placeHits() {
+  QWidget *parent = parentWidget();
+  int used = 0;
+  if (isVisible()) {
+    for (const Toast &toast : toasts_) {
+      if (!toast.action || toast.actionRect.isEmpty() || toast.leaving || toast.appear < 0.5) continue;
+      if (used == hits_.size()) hits_.push_back(new ToastActionHit(parent));
+      auto *hit = static_cast<ToastActionHit *>(hits_[used++]);
+      hit->action = toast.action;
+      const QRect target = toast.actionRect.translated(pos());
+      if (hit->geometry() != target) hit->setGeometry(target);
+      const QObjectList &siblings = parent->children();
+      if (siblings.indexOf(hit) != siblings.indexOf(this) - 1) hit->stackUnder(this);
+      if (hit->isHidden()) hit->show();
     }
+  }
+  for (int i = used; i < hits_.size(); i++) {
+    static_cast<ToastActionHit *>(hits_[i])->action = {};
+    hits_[i]->hide();
   }
 }
 // Month and weekday names follow the interface language; a Russian week starts on Monday.

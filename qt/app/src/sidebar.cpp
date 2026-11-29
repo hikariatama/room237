@@ -238,9 +238,11 @@ void AlbumTree::setBlocked(bool blocked) {
 void AlbumTree::loadIcon(const QString &thumb) {
   if (thumb.isEmpty() || iconsLoading_.contains(thumb) || icons_.contains(thumb)) return;
   iconsLoading_.insert(thumb);
-  const int side = qRound(28 * devicePixelRatioF());
-  iconPool_.start([this, thumb, side] {
-    QImage image = decodeThumbnail(thumb, side);
+  const qreal ratio = devicePixelRatioF();
+  const int side = qRound(28 * ratio);
+  iconPool_.start([this, thumb, side, ratio] {
+    // Album covers stay blurred: the sidebar is always on screen, the photos are not.
+    QImage image = Theme::blurred(decodeThumbnail(thumb, side), 3 * ratio);
     QMetaObject::invokeMethod(this, [this, thumb, image = std::move(image)] {
       iconsLoading_.remove(thumb);
       icons_.insert(thumb, image);

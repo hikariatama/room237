@@ -509,6 +509,7 @@ void Viewer::showItem(const MediaItem &item, const QRect &origin, const QImage &
   animationTimer_.stop();
   animation_.reset();
   item_ = item;
+  if (!wasOpen) openedAt_.start();
   open_ = true;
   closing_ = false;
   ready_ = false;
@@ -548,6 +549,7 @@ void Viewer::showItem(const MediaItem &item, const QRect &origin, const QImage &
     if (duration && !suspended_) {
       open01_ = 0;
       openAnimation_.stop();
+      openAnimation_.setStartValue(0.0);
       openAnimation_.setDirection(QAbstractAnimation::Forward);
       openAnimation_.setDuration(duration);
       openAnimation_.start();
@@ -897,8 +899,11 @@ void Viewer::beginClose() {
   animationTimer_.stop();
   hideChrome();
   if (backdrop_.isNull()) backdrop_ = frost_;
+  // Closed while still opening, it flies back from where it is rather than from fully open.
+  const qreal from = openAnimation_.state() == QAbstractAnimation::Running ? qBound<qreal>(0, 1 - open01_, 1) : 0.0;
   openAnimation_.stop();
-  openAnimation_.setDuration(duration);
+  openAnimation_.setStartValue(from);
+  openAnimation_.setDuration(qMax(1, qRound(duration * (1 - from))));
   openAnimation_.start();
 }
 void Viewer::closeViewer() {
@@ -1125,7 +1130,7 @@ void Viewer::mouseReleaseEvent(QMouseEvent *event) {
   if (!imageRect().contains(event->position())) beginClose();
 }
 void Viewer::mouseDoubleClickEvent(QMouseEvent *event) {
-  if (item_.isVideo) return;
+  if (!open_ || closing_ || item_.isVideo || (openedAt_.isValid() && openedAt_.elapsed() < QApplication::doubleClickInterval())) return;
   zoomAt(zoom_ > 1.001 ? 1 : 2.5, event->position());
 }
 void Viewer::resizeEvent(QResizeEvent *) {

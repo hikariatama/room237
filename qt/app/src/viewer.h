@@ -3,6 +3,7 @@
 #include "model.h"
 #include "widgets.h"
 #include <QAudioOutput>
+#include <QElapsedTimer>
 #include <QLabel>
 #include <QMediaPlayer>
 #include <QThreadPool>
@@ -101,6 +102,7 @@ private:
   void clampPan();
   void applyVideoGeometry();
   MediaItem item_;
+  QElapsedTimer openedAt_;  // A double click whose first click opened the viewer must not zoom it.
   bool open_ = false, ready_ = false, dragging_ = false, failed_ = false, moved_ = false, suspended_ = false, resumeVideo_ = false, closing_ = false, fading_ = false;
   std::atomic<int> generation_{0};
   QImage full_, fit_, preview_;

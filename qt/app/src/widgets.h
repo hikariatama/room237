@@ -234,6 +234,8 @@ public:
   void setCentered(bool centered) { centered_ = centered; }
   void setDismissOnOutside(bool on) { dismissOnOutside_ = on; }
   void setDismissOnEscape(bool on) { dismissOnEscape_ = on; }
+  // A pinned popover holds something that cannot be shown again (a recovery key); closeAll() leaves it open.
+  void setPinned(bool on) { pinned_ = on; }
   static void closeAll(QWidget *host);
   void setPanelSize(const QSize &size);
   QRect panelRect() const { return panel_; }
@@ -259,7 +261,7 @@ private:
   Qt::Edge side_ = Qt::BottomEdge;
   Qt::Alignment align_ = Qt::AlignRight;
   Surface surface_;
-  bool open_ = false, dim_ = false, dismissOnOutside_ = true, dismissOnEscape_ = true, closing_ = false, centered_ = false;
+  bool open_ = false, dim_ = false, dismissOnOutside_ = true, dismissOnEscape_ = true, closing_ = false, centered_ = false, pinned_ = false;
   QVariantAnimation fade_;
   qreal progress_ = 1;
   QPixmap frame_, frost_;
@@ -323,8 +325,6 @@ public:
   QStringList texts() const;
 protected:
   void paintEvent(QPaintEvent *) override;
-  void mouseMoveEvent(QMouseEvent *event) override;
-  void mousePressEvent(QMouseEvent *event) override;
 private:
   struct Toast {
     int id;
@@ -341,6 +341,10 @@ private:
     qreal slotFrom = 0, slot = 0;  // Places in the stack counted from the bottom: where the toast moves from and to.
   };
   void relayout();
+  // Click targets over the action buttons, siblings just under the host; the host itself never takes the mouse, so
+  // the gallery under the whole stack keeps its clicks and wheel.
+  void placeHits();
+  QVector<QWidget *> hits_;
   qreal slotOf(const Toast &toast) const { return toast.slotFrom + (toast.slot - toast.slotFrom) * shift_.currentValue().toReal(); }
   void remove(int id);
   Toast *find(int id);

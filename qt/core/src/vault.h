@@ -103,6 +103,7 @@ FileMeta readMeta(const Keys &keys, const QString &path);
 void writeMeta(const Keys &keys, const QString &path, const FileMeta &meta);  // Keeps the file's mtime.
 QByteArray decryptAll(const Keys &keys, const QString &path, qint64 limit = -1);
 void decryptToFile(const Keys &keys, const QString &path, const QString &target);  // target must not exist
+void setModificationTime(const QString &path, qint64 mtimeNs);  // Through the FileAccess view covering `path`, if any.
 
 // Random-access plaintext of an encrypted file; for decoders and the video player.
 class DecryptingDevice : public QIODevice {

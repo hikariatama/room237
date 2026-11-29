@@ -19,9 +19,11 @@
 #include "vault.h"
 #include "xattr.h"
 
+#include <QDirIterator>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSet>
+#include <QSysInfo>
 #include <QCryptographicHash>
 #include <atomic>
 #include <condition_variable>
@@ -33,7 +35,6 @@ namespace core::vault_ops {
 
 namespace {
 constexpr quint32 kMemoryKiB = 262144, kPasses = 3;
-const QString kJournal = QStringLiteral(".room237-vault-journal");
 constexpr const char *kTimestampAttribute = "user.room237.shoot_ts";
 
 // The password-derived key stays in memory until the app quits, so unlocking after a lock needs only the factor.
@@ -46,6 +47,36 @@ vault::VaultFile loadVault(const QString &root) {
   auto file = vault::VaultFile::load(root);
   if (!file) fail(QStringLiteral("This root is not encrypted"));
   return *file;
+}
+
+// Every change of the vault file reads it again under this lock: a pass saving its copy from minutes ago would drop a
+// key slot added meanwhile.
+std::mutex vaultFileMutex;
+void updateVault(const QString &root, const QString &id, const std::function<void(vault::VaultFile &)> &change) {
+  std::lock_guard lock(vaultFileMutex);
+  vault::VaultFile file = loadVault(root);
+  if (file.id != id) fail(QStringLiteral("Vault identity changed; preserving files"));
+  change(file);
+  file.save(root);
+}
+
+// Sealed files anywhere under the root, the key must outlive all of them: besides the albums' own, those in hidden
+// staging and quarantine, claims, which hold their ciphertext under a fixed name, and any file a failed step left
+// under another one. Previews, metadata and the catalog are rebuilt from the media and not counted.
+QStringList sealedFilesUnder(const QString &root) {
+  QStringList out;
+  const QDir base(root);
+  QDirIterator files(root, QDir::Files | QDir::Hidden | QDir::System | QDir::NoSymLinks, QDirIterator::Subdirectories);
+  while (files.hasNext()) {
+    const QString file = files.next();
+    QStringList parts = base.relativeFilePath(file).split(QLatin1Char('/'));
+    parts.removeLast();
+    bool derived = false;
+    for (const QString &part : parts) derived |= part == thumb::kThumbDir || part == metadata::kMetaDir || part == catalog::kDirectory;
+    // By content too: a failed step may leave ciphertext under another name.
+    if (!derived && (constants::isEncryptedName(file) || vault::isEncryptedFile(file))) out << file;
+  }
+  return out;
 }
 
 vault::Keys keysFrom(const vault::Secret &master, const QString &id) {
@@ -71,10 +102,42 @@ std::optional<vault::Secret> tryOpen(const vault::VaultFile &file, const vault::
   return std::nullopt;
 }
 
-const vault::Slot *slotFor(const vault::VaultFile &file, const QString &kind) {
-  for (const vault::Slot &slot : file.keySlots)
-    if (slot.kind == kind) return &slot;
-  return nullptr;
+// --- Slots per computer ----------------------------------------------------------------------------------------------
+// A Secure Enclave, Windows Hello or TPM key exists in one computer, and a root on a shared drive keeps a slot for each
+// computer it is opened on. Such a slot carries a tag of its computer, derived with the vault id so that two roots do
+// not share it: an unlock asks this computer's key, and enrolling again replaces only this computer's slot.
+const QString kDeviceParam = QStringLiteral("device");
+bool deviceBound(const QString &kind) {
+  return kind == QLatin1String("macos-se") || kind == QLatin1String("windows-hello") || kind == QLatin1String("tpm2") || kind == QLatin1String("test");
+}
+QString deviceTag(const QString &vaultId) {
+  QByteArray machine = QSysInfo::machineUniqueId();
+#if defined(ROOM237_QA) || defined(ROOM237_TEST_FACTOR)
+  if (qEnvironmentVariableIsSet("ROOM237_TEST_DEVICE")) machine = qgetenv("ROOM237_TEST_DEVICE");
+#endif
+  if (machine.isEmpty()) return {};
+  return sha256Hex(QByteArrayLiteral("room237 device v1|") + machine + '|' + vaultId.toUtf8()).left(32);
+}
+QString tagOf(const vault::Slot &slot) { return slot.params.value(kDeviceParam).toString(); }
+// The slots of `kind` an unlock tries, in order: this computer's, then untagged ones of earlier releases. Other
+// computers' slots only when neither exists: this computer's tag changes when its system is reinstalled.
+std::vector<const vault::Slot *> slotsFor(const vault::VaultFile &file, const QString &kind) {
+  const QString mine = deviceBound(kind) ? deviceTag(file.id) : QString();
+  std::vector<const vault::Slot *> own, untagged, other;
+  for (const vault::Slot &slot : file.keySlots) {
+    if (slot.kind != kind) continue;
+    if (tagOf(slot).isEmpty()) untagged.push_back(&slot);
+    else if (!mine.isEmpty() && tagOf(slot) == mine) own.push_back(&slot);
+    else other.push_back(&slot);
+  }
+  own.insert(own.end(), untagged.begin(), untagged.end());
+  return own.empty() ? other : own;
+}
+// The person answered the prompt, or it refused them: asking the next slot would prompt again for nothing.
+bool promptAnswered(const QString &message) {
+  for (const char *answer : {"cancelled", "Wrong PIN", "locked", "needs its PIN", "Enter the TPM PIN", "refused the operation"})
+    if (message.contains(QLatin1String(answer))) return true;
+  return false;
 }
 
 // Media of one album that still need encrypting or decrypting.
@@ -96,42 +159,15 @@ QJsonObject attributesOf(const QString &file) {
   return out;
 }
 
-// --- Journal: one line per file conversion; a crash finishes or undoes the started ones. ----------------------------
-
-// Workers of a pass append to the same journals. Never destroyed: detached workers may hold it.
-std::mutex &journalMutex = *new std::mutex;
-
-// Records are sealed: they hold original names.
-void appendJournal(const vault::Keys &keys, const QString &album, const QJsonObject &record) {
-  std::lock_guard lock(journalMutex);
-  QFile file(path::join(album, kJournal));
-  if (!openFile(file, path::join(album, kJournal), QIODevice::WriteOnly | QIODevice::Append)) fail(file.errorString());
-  const QByteArray bytes = vault::seal(keys.rows, QJsonDocument(record).toJson(QJsonDocument::Compact), QByteArrayLiteral("journal")).toBase64() + '\n';
-  if (file.write(bytes) != bytes.size()) fail(file.errorString());
-  syncOpenedFile(file);
-}
-std::vector<QJsonObject> readJournal(const vault::Keys &keys, const QString &album) {
-  std::vector<QJsonObject> out;
-  QFile file(path::join(album, kJournal));
-  if (!entryExists(path::join(album, kJournal))) return out;
-  if (!openFile(file, path::join(album, kJournal), QIODevice::ReadOnly)) fail(file.errorString());
-  for (const QByteArray &line : file.readAll().split('\n')) {
-    if (line.trimmed().isEmpty()) continue;
-    const auto plain = vault::open(keys.rows, QByteArray::fromBase64(line.trimmed()), QByteArrayLiteral("journal"));
-    if (!plain) fail(QStringLiteral("Damaged conversion journal; preserved for recovery"));
-    QJsonParseError error;
-    const auto document = QJsonDocument::fromJson(*plain, &error);
-    if (error.error != QJsonParseError::NoError || !document.isObject()) fail(QStringLiteral("Invalid conversion journal; preserved for recovery"));
-    const auto record = document.object();
-    if (record.contains("done")) {
-      if (record.size() != 1 || !validFileName(record.value("done").toString())) fail(QStringLiteral("Invalid conversion completion"));
-    } else if ((record.size() != 3 && record.size() != 5) || !validFileName(record.value("plain").toString()) || !constants::isEncryptedName(record.value("id").toString()) ||
-               (record.value("op").toString() != QLatin1String("encrypt") && record.value("op").toString() != QLatin1String("decrypt"))) fail(QStringLiteral("Invalid conversion record"));
-    out.push_back(record);
-  }
-  if (file.error() != QFileDevice::NoError) fail(file.errorString());
-  return out;
-}
+// --- Conversion state on disk -------------------------------------------------------------------------------------
+// A conversion leaves only self-describing entries: a sealed file's header holds the original name, size, digest,
+// mtime and attributes; a claim is named after the public ciphertext id; a decryption's staging name derives from it.
+// Recovery reads these and nothing else. Earlier releases also kept a sealed per-album journal that duplicated them;
+// it is removed unread.
+const QString kLegacyJournal = QStringLiteral(".room237-vault-journal");
+const QString kClaimPrefix = QStringLiteral(".room237-vault-claim-");
+const QString kEncryptStaging = QStringLiteral(".room237-vault-tmp-encrypt-");
+const QString kDecryptStaging = QStringLiteral(".room237-vault-tmp-decrypt-");
 
 QString uniqueName(const QString &dir, const QString &name, const QSet<QString> &reserved) {
   if (!entryExists(path::join(dir, name)) && !reserved.contains(name)) return name;
@@ -200,7 +236,7 @@ public:
   void remove(const std::function<void()> &verifyDestination) {
     if (!file_) {
       if (staging_) {
-        if (!staging_->entries().empty()) fail(QStringLiteral("Unknown conversion claim entries; preserving journal"));
+        if (!staging_->entries().empty()) fail(QStringLiteral("Unknown conversion claim entries; preserving them"));
         album_->removeEmpty(claimName_, &*staging_);
       }
       return;
@@ -227,8 +263,8 @@ public:
     staging_->removeFileIfPresent(entry_, &expected, file_.get());
     staging_->sync();
     view_->unpin(logical_);
-    // Unknown or exchanged entries are retained with the original conversion journal.
-    if (!staging_->entries().empty()) fail(QStringLiteral("Unknown entries in conversion claim; preserving journal"));
+    // Unknown or exchanged entries stay in the claim.
+    if (!staging_->entries().empty()) fail(QStringLiteral("Unknown entries in conversion claim; preserving them"));
     album_->removeEmpty(claimName_, &*staging_);
     album_->sync();
   }
@@ -256,42 +292,6 @@ void validateConversionContent(const vault::Keys &keys, const QString &plain, co
   if (source.error() != QFileDevice::NoError || encrypted.pos() != encrypted.size()) fail(QStringLiteral("Cannot verify conversion content"));
 }
 
-void recoverPublication(const vault::Keys &keys, const QString &album, const QString &plainName, const QString &id, bool encrypt) {
-  auto *view = FileAccess::current(album);
-  auto parent = view->directory(album);
-  const QString target = encrypt ? id : plainName;
-  const QString prefix = QStringLiteral(".room237-vault-tmp-") + (encrypt ? QStringLiteral("encrypt-") : QStringLiteral("decrypt-")) + sha256Hex(id.toUtf8()) + QLatin1Char('-');
-  for (const auto &entry : parent->entries()) {
-    if (!entry.name.startsWith(prefix)) continue;
-    if (!entry.isDir) fail(QStringLiteral("Conversion staging changed; preserving journal"));
-    auto staging = parent->childForRemoval(entry.name);
-    staging.requirePrivate();
-    if (!staging.info("published").exists) continue;  // Publication had not started; the original remains authoritative.
-    const QString staged = path::join(path::join(album, entry.name), "published");
-    auto opened = staging.openRegular("published", QIODevice::ReadOnly, true);
-    view->bind(staged, opened);
-    if (encrypt) {
-      if (vault::readMeta(keys, staged).name != plainName) fail(QStringLiteral("Retained ciphertext belongs to another original; preserving journal"));
-      const QString original = path::join(album, plainName);
-      if (view->info(original).exists) validateConversionContent(keys, original, staged);
-      else fail(QStringLiteral("Original missing during publication recovery; preserving journal"));
-    } else validateConversionContent(keys, staged, path::join(album, id));
-    const auto expected = openedFileInfo(*opened), named = staging.info("published");
-    if (!sameObject(expected, named)) fail(QStringLiteral("Retained publication changed; preserving journal"));
-    view->checkpoint(QStringLiteral("before_recovery_publication"), staged, path::join(album, target));
-    QString error;
-    if (!staging.renameTo("published", *parent, target, false, &error, opened.get())) fail(error);
-    const auto published = parent->info(target);
-    if (!sameObject(expected, published)) {
-      if (published.exists) parent->claim(target, staging, "published", published);
-      fail(QStringLiteral("Recovered publication changed; preserving journal"));
-    }
-    parent->sync(); staging.sync(); view->bindPublished(path::join(album, target), opened, parent);
-    if (!staging.entries().empty()) fail(QStringLiteral("Unknown conversion staging entries; preserving journal"));
-    parent->removeEmpty(entry.name, &staging);
-  }
-}
-
 void finishEncrypted(const vault::Keys &keys, const QString &album, const QString &plainName, const QString &id) {
   const QString plain = path::join(album, plainName), target = path::join(album, id);
   ConversionSource source(keys, album, plainName, id, true);
@@ -301,7 +301,7 @@ void finishEncrypted(const vault::Keys &keys, const QString &album, const QStrin
   if (vault::readMeta(keys, target).name != plainName) fail(QStringLiteral("Conversion target belongs to another original"));
   if (source.exists()) {
     validateConversionContent(keys, plain, target);
-    if (attributesOf(plain) != vault::readMeta(keys, target).xattrs) fail(QStringLiteral("Original attributes changed; preserving original and journal"));
+    if (attributesOf(plain) != vault::readMeta(keys, target).xattrs) fail(QStringLiteral("Original attributes changed; preserving the original"));
   }
   const QString thumbDir = path::join(album, thumb::kThumbDir);
   const QString plainThumb = thumb::thumbPath(plain, thumbDir);
@@ -312,8 +312,8 @@ void finishEncrypted(const vault::Keys &keys, const QString &album, const QStrin
   for (const QString &stale : thumb::deletedThumbnailPaths(plainName, thumbDir)) removeFileIfExists(stale);
   if (source.exists()) if (const auto timestamp = metadata::readEmbeddedTimestamp(plain)) metadata::writeEmbeddedTimestamp(target, *timestamp);
   metadata::ensureDatabase(album);
-  // After a crash the row may already carry the new name.
-  FileMetaEntry entry = album_db::readFile(databaseOf(album), plainName).value_or(album_db::readFile(databaseOf(album), id).value_or(FileMetaEntry{}));
+  // After a crash the row may already carry the new name; a row of the ciphertext wins over one of a later copy.
+  FileMetaEntry entry = album_db::readFile(databaseOf(album), id).value_or(album_db::readFile(databaseOf(album), plainName).value_or(FileMetaEntry{}));
   entry.vaultName = plainName;
   refreshRevisions(entry, target, thumbDir);
   if (const auto timestamp = metadata::readEmbeddedTimestamp(target)) entry.metaEmbeddedTimestamp = timestamp;
@@ -325,62 +325,269 @@ void finishEncrypted(const vault::Keys &keys, const QString &album, const QStrin
   } catch (const Error &) {
   }
   source.remove([&] {
-    if (!sameObject(view->directory(album)->info(id), openedFileInfo(*sealed))) fail(QStringLiteral("Ciphertext destination changed; preserving original and journal"));
+    if (!sameObject(view->directory(album)->info(id), openedFileInfo(*sealed))) fail(QStringLiteral("Ciphertext destination changed; preserving the original"));
   });
   view->checkpoint(QStringLiteral("after_encrypt_source_removal"), plain);
 }
 
 void finishDecrypted(const vault::Keys &keys, const QString &album, const QString &id, const QString &name);
 
-void recoverJournal(const vault::Keys &keys, const QString &album) {
-  const std::vector<QJsonObject> records = readJournal(keys, album);
-  if (records.empty()) return;
-  QSet<QString> done;
-  for (const QJsonObject &record : records)
-    if (record.contains(QLatin1String("done"))) done.insert(record.value(QLatin1String("done")).toString());
-  for (const QJsonObject &record : records) {
-    if (record.contains(QLatin1String("done"))) continue;
-    const QString kind = record.value(QLatin1String("op")).toString();
-    const QString plainName = record.value(QLatin1String("plain")).toString(), id = record.value(QLatin1String("id")).toString();
-    if (!validFileName(plainName) || !validFileName(id) || done.contains(id)) continue;
-    if (kind != QLatin1String("encrypt") && kind != QLatin1String("decrypt")) continue;
-    const QString plain = path::join(album, plainName), sealed = path::join(album, id);
-    FileAccess recordAccess(FileAccess::capture());
-    auto recoveryTree = album_tree::read({album});
-    ConversionSource retained(keys, album, plainName, id, kind == QLatin1String("encrypt"));
-    if (kind == QLatin1String("encrypt") || kind == QLatin1String("decrypt")) recoverPublication(keys, album, plainName, id, kind == QLatin1String("encrypt"));
-    if (kind == QLatin1String("encrypt")) {
-      // The sealed copy is published only complete; if it exists, the original's removal is all that may be left.
-      bool complete = false;
-      try {
-        complete = recordAccess.directory(album)->info(id).isFile && vault::readMeta(keys, sealed).name == plainName;
-      } catch (const Error &) {
+// Whether uniqueName() could have chosen `name` for a file originally called `original`.
+bool restoredNameFor(const QString &name, const QString &original) {
+  if (name == original) return true;
+  const int dot = original.lastIndexOf(QLatin1Char('.'));
+  const QString stem = dot > 0 ? original.left(dot) : original, ext = dot > 0 ? original.mid(dot) : QString();
+  if (name.size() <= stem.size() + 1 + ext.size() || !name.startsWith(stem + QLatin1Char('_')) || !name.endsWith(ext)) return false;
+  for (const QChar c : QStringView(name).mid(stem.size() + 1, name.size() - stem.size() - 1 - ext.size()))
+    if (c < QLatin1Char('0') || c > QLatin1Char('9')) return false;
+  return true;
+}
+
+bool matchesDigest(const QString &file, const vault::FileMeta &meta) {
+  if (meta.sha256.isEmpty()) return false;
+  QFile opened;
+  if (!openFile(opened, file, QIODevice::ReadOnly) || quint64(opened.size()) != meta.size) return false;
+  QCryptographicHash hash(QCryptographicHash::Sha256);
+  return hash.addData(&opened) && hash.result() == meta.sha256;
+}
+
+// A claimed entry with one under its own name in the album again, put back by hand or by a copy tool. The same bytes
+// are one file and the claimed copy goes; different ones are both kept.
+bool dropClaimedTwin(const Directory &claim, const QString &entry, const Directory &album, const QString &name) {
+  if (!album.info(name).isFile) return false;
+  auto claimed = claim.openRegular(entry, QIODevice::ReadOnly, true), named = album.openRegular(name);
+  bool same = claimed->size() == named->size();
+  while (same && !claimed->atEnd()) {
+    const QByteArray a = claimed->read(1 << 20), b = named->read(a.size());
+    same = !a.isEmpty() && a == b;
+  }
+  if (!same) fail(QStringLiteral("Conversion original and retained claim both exist; preserving them"));
+  const FileInfo expected = openedFileInfo(*claimed);
+  claim.removeFileIfPresent(entry, &expected, claimed.get());
+  claim.sync();
+  return true;
+}
+
+void finishEncryptedLocked(const vault::Keys &keys, const QString &album, const QString &plainName, const QString &id) {
+  auto tree = album_tree::read({album});
+  auto maintenance = media_delete::lockMaintenance(album);
+  auto [moving, guard] = metadata::lockMetadataForMoveWithTree({album}, *tree);
+  finishEncrypted(keys, album, plainName, id);
+}
+
+// Finishes the conversions a crash interrupted in `album`, from what the album holds. `encrypting` only decides which
+// copy goes when an original and its identical counterpart are both in place; the content survives either way. A
+// problem with one item leaves its entries as they are, is returned, and does not hold back the others.
+QStringList recoverAlbum(const vault::Keys &keys, const QString &album, bool encrypting) {
+  QStringList problems;
+  const auto attempt = [&](const QString &item, const std::function<void()> &work) {
+    try {
+      FileAccess itemAccess(FileAccess::capture());
+      work();
+    } catch (const std::exception &error) {
+      problems << QString::fromUtf8(error.what());
+      qWarning("Cannot recover %s: %s", qUtf8Printable(path::join(album, item)), error.what());
+    }
+  };
+  const auto entries = [&] { return FileAccess::current(album)->directory(album)->entries(); };
+  attempt(kLegacyJournal, [&] { removeFileIfExists(path::join(album, kLegacyJournal)); });
+
+  // A complete staged copy whose rename into the album did not happen. Its source is still in place.
+  QSet<QString> published;
+  for (const DirEntry &entry : entries()) {
+    const bool encryptStage = entry.name.startsWith(kEncryptStaging);
+    if (!encryptStage && !entry.name.startsWith(kDecryptStaging)) continue;
+    attempt(entry.name, [&] {
+      auto *view = FileAccess::current(album);
+      auto parent = view->directory(album);
+      if (!entry.isDir) fail(QStringLiteral("Conversion staging changed; preserving it"));
+      auto staging = parent->childForRemoval(entry.name);
+      staging.requirePrivate();
+      if (!staging.info(QStringLiteral("published")).exists) return;  // Never completed.
+      const QString staged = path::join(path::join(album, entry.name), QStringLiteral("published"));
+      auto opened = staging.openRegular(QStringLiteral("published"), QIODevice::ReadOnly, true);
+      view->bind(staged, opened);
+      QString target, sealed;
+      vault::FileMeta meta;
+      if (encryptStage) {
+        // The ciphertext id is not recoverable from the staging name; any fresh id serves.
+        meta = vault::readMeta(keys, staged);
+        target = sealed = vault::newPhysicalName();
+      } else {
+        for (const DirEntry &candidate : parent->entries())
+          if (candidate.isFile && constants::isEncryptedName(candidate.name) &&
+              entry.name.startsWith(kDecryptStaging + sha256Hex(candidate.name.toUtf8()) + QLatin1Char('-'))) sealed = candidate.name;
+        if (sealed.isEmpty()) fail(QStringLiteral("Restored copy without its ciphertext; preserving it"));
+        validateConversionContent(keys, staged, path::join(album, sealed));
+        meta = vault::readMeta(keys, path::join(album, sealed));
+        if (!validFileName(meta.name)) fail(QStringLiteral("Invalid original name in %1").arg(path::join(album, sealed)));
+        target = uniqueName(album, meta.name, {});
       }
-      if (complete) {
-        auto maintenance = media_delete::lockMaintenance(album);
-        auto [moving, guard] = metadata::lockMetadataForMoveWithTree({album}, *recoveryTree);
-        finishEncrypted(keys, album, plainName, id);
-      } else if (!retained.exists() || recordAccess.directory(album)->info(id).exists || retained.claimed()) fail(QStringLiteral("Ambiguous encryption recovery; preserving all entries and journal"));
-    } else if (kind == QLatin1String("decrypt")) {
-      bool restored = false;
-      try {
-        const auto named = recordAccess.directory(album)->info(plainName);
-        restored = named.isFile && retained.exists() && vault::readMeta(keys, sealed).size == named.size;
-      } catch (const Error &) {
+      const auto expected = openedFileInfo(*opened);
+      if (!sameObject(expected, staging.info(QStringLiteral("published")))) fail(QStringLiteral("Retained publication changed; preserving it"));
+      view->checkpoint(QStringLiteral("before_recovery_publication"), staged, path::join(album, target));
+      QString error;
+      if (!staging.renameTo(QStringLiteral("published"), *parent, target, false, &error, opened.get())) fail(error);
+      const auto now = parent->info(target);
+      if (!sameObject(expected, now)) {
+        if (now.exists) parent->claim(target, staging, QStringLiteral("published"), now);
+        fail(QStringLiteral("Recovered publication changed; preserving it"));
       }
-      if (!retained.exists() && recordAccess.directory(album)->info(plainName).isFile && record.contains("sha256")) {
-        QFile restoredFile;
-        if (!openFile(restoredFile, plain, QIODevice::ReadOnly)) fail(restoredFile.errorString());
-        QCryptographicHash hash(QCryptographicHash::Sha256);
-        if (!hash.addData(&restoredFile) || QString::fromLatin1(hash.result().toHex()) != record.value("sha256").toString() ||
-            QString::number(restoredFile.size()) != record.value("size").toString()) fail(QStringLiteral("Restored content changed; preserving journal"));
-        continue;
+      parent->sync();
+      staging.sync();
+      view->bindPublished(path::join(album, target), opened, parent);
+      if (meta.mtimeNs) vault::setModificationTime(path::join(album, target), meta.mtimeNs);
+      published.insert(sealed);
+      if (!staging.entries().empty()) fail(QStringLiteral("Unknown conversion staging entries; preserving them"));
+      parent->removeEmpty(entry.name, &staging);
+    });
+  }
+
+  // A claimed source: its counterpart was complete when it was claimed, so only its removal is left.
+  QStringList unclaim;
+  for (const DirEntry &entry : entries()) {
+    if (!entry.name.startsWith(kClaimPrefix)) continue;
+    const QString id = entry.name.mid(kClaimPrefix.size());
+    attempt(entry.name, [&] {
+      auto *view = FileAccess::current(album);
+      auto parent = view->directory(album);
+      if (!entry.isDir || !validFileName(id) || !constants::isEncryptedName(id)) fail(QStringLiteral("Conversion claim changed; preserving it"));
+      auto claim = parent->childForRemoval(entry.name);
+      claim.requirePrivate();
+      if (claim.info(QStringLiteral("plain")).exists) {
+        if (!parent->info(id).isFile) fail(QStringLiteral("Claimed original without its ciphertext; preserving it"));
+        const QString plainName = vault::readMeta(keys, path::join(album, id)).name;
+        if (dropClaimedTwin(claim, QStringLiteral("plain"), *parent, plainName)) {
+          if (claim.entries().empty()) parent->removeEmpty(entry.name, &claim);
+          return;  // The original in the album goes with the ciphertext like any other, below.
+        }
+        finishEncryptedLocked(keys, album, plainName, id);
+      } else if (claim.info(QStringLiteral("sealed")).exists) {
+        if (dropClaimedTwin(claim, QStringLiteral("sealed"), *parent, id)) {
+          if (claim.entries().empty()) parent->removeEmpty(entry.name, &claim);
+          return;
+        }
+        QString restored;
+        {
+          ConversionSource retained(keys, album, {}, id, false);  // Serves the claimed ciphertext at its own name.
+          const vault::FileMeta meta = vault::readMeta(keys, path::join(album, id));
+          for (const DirEntry &candidate : parent->entries()) {
+            if (!candidate.isFile || !restoredNameFor(candidate.name, meta.name)) continue;
+            const FileInfo info = parent->info(candidate.name);
+            if (info.size == meta.size && matchesDigest(path::join(album, candidate.name), meta)) { restored = candidate.name; break; }
+          }
+        }
+        if (restored.isEmpty()) unclaim << entry.name;
+        else finishDecrypted(keys, album, id, restored);
+      } else if (claim.entries().empty()) {
+        parent->removeEmpty(entry.name, &claim);
+      } else {
+        fail(QStringLiteral("Unknown entries in conversion claim; preserving them"));
       }
-      if (restored) finishDecrypted(keys, album, id, plainName);
-      else if (!retained.exists() || recordAccess.directory(album)->info(plainName).exists || retained.claimed()) fail(QStringLiteral("Ambiguous decryption recovery; preserving all entries and journal"));
+    });
+  }
+  // A claimed ciphertext without its restored copy goes back under its own name and is decrypted again.
+  for (const QString &name : unclaim) {
+    attempt(name, [&] {
+      auto parent = FileAccess::current(album)->directory(album);
+      const QString id = name.mid(kClaimPrefix.size());
+      auto claim = parent->childForRemoval(name);
+      claim.requirePrivate();
+      const FileInfo expected = claim.info(QStringLiteral("sealed"));
+      if (!expected.isFile || parent->info(id).exists) fail(QStringLiteral("Conversion original and retained claim both exist; preserving them"));
+      QString error;
+      if (!claim.renameTo(QStringLiteral("sealed"), *parent, id, false, &error)) fail(error);
+      if (!sameObject(expected, parent->info(id))) fail(QStringLiteral("Restored ciphertext changed; preserving it"));
+      parent->sync();
+      claim.sync();
+      if (!claim.entries().empty()) fail(QStringLiteral("Unknown entries in conversion claim; preserving them"));
+      parent->removeEmpty(name, &claim);
+    });
+  }
+
+  // An original next to its complete counterpart, before the claim. A conversion keeps the original's mtime on both,
+  // which picks the few sealed files worth opening.
+  std::map<QString, FileInfo> plain;
+  QSet<qint64> plainTimes;
+  QStringList sealed;
+  {
+    auto parent = FileAccess::current(album)->directory(album);
+    for (const DirEntry &entry : parent->entries()) {
+      if (!entry.isFile) continue;
+      if (constants::isEncryptedName(entry.name)) sealed << entry.name;
+      else if (constants::isMedia(entry.name)) {
+        const FileInfo info = parent->info(entry.name);
+        plain.emplace(entry.name, info);
+        plainTimes.insert(info.mtimeNs);
+      }
     }
   }
-  removeFileIfExists(path::join(album, kJournal));
+  if (plain.empty()) return problems;
+  for (const QString &id : sealed) {
+    attempt(id, [&] {
+      const FileInfo info = FileAccess::current(album)->directory(album)->info(id);
+      if (!info.isFile || (!plainTimes.contains(info.mtimeNs) && !published.contains(id))) return;
+      vault::FileMeta meta;
+      try {
+        meta = vault::readMeta(keys, path::join(album, id));
+      } catch (const Error &) {
+        return;  // Not a conversion of this library; the passes leave it alone too.
+      }
+      if (encrypting) {
+        const auto it = plain.find(meta.name);
+        if (it == plain.end() || it->second.size != meta.size || it->second.mtimeNs != meta.mtimeNs) return;
+        const QString original = path::join(album, meta.name);
+        if (!matchesDigest(original, meta) || attributesOf(original) != meta.xattrs) return;
+        finishEncryptedLocked(keys, album, meta.name, id);
+        plain.erase(it);
+      } else {
+        for (const auto &[name, candidate] : plain) {
+          if (candidate.size != meta.size || candidate.mtimeNs != meta.mtimeNs || !restoredNameFor(name, meta.name)) continue;
+          if (!matchesDigest(path::join(album, name), meta)) continue;
+          const QString restored = name;
+          finishDecrypted(keys, album, id, restored);
+          plain.erase(restored);
+          return;
+        }
+      }
+    });
+  }
+  return problems;
+}
+
+// Sealed files outside the albums' own entries, decrypted with the vault key before it goes: one in a deletion's or a
+// move's quarantine is decrypted in place, where that quarantine keeps it. An unfinished encryption's partial
+// ciphertext is dropped: its original never left its place. Claims are their recovery's: one it could not settle
+// keeps the vault. Each file that cannot be restored is returned and keeps the vault too.
+QStringList decryptLeftovers(const vault::Keys &keys, const QString &root, const QStringList &albums) {
+  QStringList problems;
+  const QSet<QString> albumSet(albums.begin(), albums.end());
+  for (const QString &file : sealedFilesUnder(root)) {
+    const QString dir = path::parent(file), dirName = path::fileName(dir);
+    if (albumSet.contains(dir)) continue;  // The pass has decrypted it or said why not.
+    // Only places whose contents are known; anything else is left as it is and keeps the vault.
+    bool quarantined = false;
+    for (const QString &part : QDir(root).relativeFilePath(dir).split(QLatin1Char('/')))
+      quarantined |= part.startsWith(QLatin1String(".room237-orphan-delete-")) || part.startsWith(QLatin1String(".room237-unfinished-"));
+    const bool partial = dirName.startsWith(kEncryptStaging) && path::fileName(file) == QLatin1String("data");
+    if ((!quarantined && !partial) || !lstat(file).isFile) continue;
+    try {
+      FileAccess leftover(FileAccess::capture());
+      if (partial) {
+        removeFile(file);
+        QDir().rmdir(dir);
+        continue;
+      }
+      const vault::FileMeta meta = vault::readMeta(keys, file);
+      if (!validFileName(meta.name)) fail(QStringLiteral("Invalid original name in %1").arg(file));
+      vault::decryptToFile(keys, file, path::join(dir, uniqueName(dir, meta.name, {})));
+      removeFile(file);
+    } catch (const std::exception &error) {
+      problems << QStringLiteral("%1: %2").arg(QDir(root).relativeFilePath(file), QString::fromUtf8(error.what()));
+      qWarning("Cannot restore %s: %s", qUtf8Printable(file), error.what());
+    }
+  }
+  return problems;
 }
 
 bool encryptOne(const vault::Keys &keys, const QString &album, const QString &name, const FileInfo &admitted) {
@@ -410,7 +617,6 @@ bool encryptOne(const vault::Keys &keys, const QString &album, const QString &na
   // The sealed copy is written beside the original under its random name and appears whole; the original stays until
   // the copy is complete. Only the switch from one to the other holds the album's locks, so files encrypt in parallel.
   const QString id = vault::newPhysicalName();
-  appendJournal(keys, album, {{QStringLiteral("op"), QStringLiteral("encrypt")}, {QStringLiteral("plain"), name}, {QStringLiteral("id"), id}});
   vault::FileMeta meta;
   meta.name = name;
   meta.mtimeNs = before.mtimeNs;
@@ -426,11 +632,9 @@ bool encryptOne(const vault::Keys &keys, const QString &album, const QString &na
   const FileInfo now = view->directory(album)->info(name);
   if (!now.isFile || now.mtimeNs != before.mtimeNs || now.size != before.size || now.ino != before.ino || now.dev != before.dev) {
     removeFileIfExists(path::join(album, id));
-    appendJournal(keys, album, {{QStringLiteral("done"), id}});
     return false;
   }
   finishEncrypted(keys, album, name, id);
-  appendJournal(keys, album, {{QStringLiteral("done"), id}});
   return true;
 }
 
@@ -480,11 +684,14 @@ void runEncryption(const QString &root) {
   if (!keys) fail(QStringLiteral("This library is locked"));
   FileAccess access(FileAccess::snapshot(keys->filesystem));
   auto passLease = FileLock::acquireIn(*access.directory(root), QStringLiteral(".room237-vault-setup.lock"), std::chrono::milliseconds(0), std::chrono::milliseconds(5));
+  // Two processes converting one root would take each other's files for leftovers.
+  if (!passLease) fail(QStringLiteral("Another Room237 is converting this root"));
   directory_move::recover(root);
   vault::VaultFile file = loadVault(root);
   if (file.id != keys->id) fail(QStringLiteral("Vault identity changed; preserving files"));
   const QStringList albums = albumsOf(root);
-  for (const QString &album : albums) recoverJournal(*keys, album);
+  QStringList recovery;
+  for (const QString &album : albums) recovery += recoverAlbum(*keys, album, true);
   std::vector<std::tuple<QString, QString, FileInfo, QString>> work;
   for (const QString &album : albums) {
     auto admitted = access.directory(album);
@@ -493,18 +700,15 @@ void runEncryption(const QString &root) {
         work.emplace_back(album, entry.name, admitted->info(entry.name), admitted->identity());
   }
   // After an unlock there is usually nothing left to do.
-  if (work.empty() && file.state == QLatin1String("encrypted")) {
+  if (work.empty() && recovery.isEmpty() && file.state == QLatin1String("encrypted")) {
     emitProgress(root, QStringLiteral("encrypted"), 0, 0);
     return;
   }
-  if (file.state != QLatin1String("encrypting")) {
-    file.state = QStringLiteral("encrypting");
-    file.save(root);
-  }
+  if (file.state != QLatin1String("encrypting")) updateVault(root, keys->id, [](vault::VaultFile &current) { current.state = QStringLiteral("encrypting"); });
   std::atomic<int> done = 0;
   emitProgress(root, QStringLiteral("encrypting"), 0, int(work.size()));
   std::mutex errorMutex;
-  QString lastError;
+  QString lastError = recovery.isEmpty() ? QString() : recovery.last();
   const auto filesystem = FileAccess::capture();
   forEachParallel(work.size(), [&](size_t i) {
     FileAccess worker(filesystem);
@@ -524,7 +728,8 @@ void runEncryption(const QString &root) {
   }, [&] { return vault::keysFor(root) != nullptr; });
   if (!vault::keysFor(root)) fail(QStringLiteral("This library is locked"));
   FileAccess finishing(FileAccess::snapshot(filesystem));
-  for (const QString &album : albumsOf(root)) recoverJournal(*keys, album);
+  for (const QString &album : albumsOf(root))
+    if (const QStringList problems = recoverAlbum(*keys, album, true); !problems.isEmpty()) lastError = problems.last();
   auto finishingTree = album_tree::write(root);
   const auto currentAlbums = albumsOf(root);
   for (const QString &album : currentAlbums)
@@ -541,9 +746,7 @@ void runEncryption(const QString &root) {
     album_db::reseal(databaseOf(album), true);
   }
   removePlainIndexes(root, currentAlbums);
-  file = loadVault(root);
-  file.state = lastError.isEmpty() ? QStringLiteral("encrypted") : QStringLiteral("encrypting");
-  file.save(root);
+  updateVault(root, keys->id, [&](vault::VaultFile &current) { current.state = lastError.isEmpty() ? QStringLiteral("encrypted") : QStringLiteral("encrypting"); });
   emitProgress(root, lastError.isEmpty() ? QStringLiteral("encrypted") : QStringLiteral("incomplete"), done.load(), int(work.size()), lastError);
 }
 
@@ -589,7 +792,7 @@ void finishDecrypted(const vault::Keys &keys, const QString &album, const QStrin
   } catch (const Error &) {
   }
   source.remove([&] {
-    if (!sameObject(view->directory(album)->info(name), openedFileInfo(*restored))) fail(QStringLiteral("Restored destination changed; preserving ciphertext and journal"));
+    if (!sameObject(view->directory(album)->info(name), openedFileInfo(*restored))) fail(QStringLiteral("Restored destination changed; preserving the ciphertext"));
   });
   view->checkpoint(QStringLiteral("after_decrypt_source_removal"), plain);
   for (const QString &stale : thumb::deletedThumbnailPaths(id, thumbDir)) removeFileIfExists(stale);
@@ -609,11 +812,9 @@ bool decryptOne(const vault::Keys &keys, const QString &album, const QString &id
     name = uniqueName(album, meta.name, reserved);
     reserved.insert(name);
   }
-  appendJournal(keys, album, {{QStringLiteral("op"), QStringLiteral("decrypt")}, {QStringLiteral("plain"), name}, {QStringLiteral("id"), id}, {QStringLiteral("sha256"), QString::fromLatin1(meta.sha256.toHex())}, {QStringLiteral("size"), QString::number(meta.size)}});
   // Written to a temporary file and moved into place whole, outside the album's locks.
   vault::decryptToFile(keys, sealed, path::join(album, name));
   finishDecrypted(keys, album, id, name);
-  appendJournal(keys, album, {{QStringLiteral("done"), id}});
   return true;
 }
 
@@ -622,13 +823,21 @@ void runDecryption(const QString &root) {
   if (!keys) fail(QStringLiteral("This library is locked"));
   FileAccess access(FileAccess::snapshot(keys->filesystem));
   auto passLease = FileLock::acquireIn(*access.directory(root), QStringLiteral(".room237-vault-setup.lock"), std::chrono::milliseconds(0), std::chrono::milliseconds(5));
+  if (!passLease) fail(QStringLiteral("Another Room237 is converting this root"));
   directory_move::recover(root);
-  vault::VaultFile file = loadVault(root);
-  if (file.id != keys->id) fail(QStringLiteral("Vault identity changed; preserving files"));
-  file.state = QStringLiteral("decrypting");
-  file.save(root);
+  updateVault(root, keys->id, [](vault::VaultFile &current) { current.state = QStringLiteral("decrypting"); });
   const QStringList albums = albumsOf(root);
-  for (const QString &album : albums) recoverJournal(*keys, album);
+  QStringList recovery;
+  // Interrupted deletions and moves put their files back first, so none stays sealed in their staging.
+  for (const QString &album : albums) {
+    try {
+      media_delete::recoverAlbum(album);
+      media_move::recoverAlbum(album);
+    } catch (const std::exception &error) {
+      recovery << QString::fromUtf8(error.what());
+    }
+    recovery += recoverAlbum(*keys, album, false);
+  }
   std::vector<std::tuple<QString, QString, FileInfo, QString>> work;
   for (const QString &album : albums) {
     auto admitted = access.directory(album);
@@ -638,7 +847,7 @@ void runDecryption(const QString &root) {
   std::atomic<int> done = 0;
   emitProgress(root, QStringLiteral("decrypting"), 0, int(work.size()));
   std::mutex errorMutex;
-  QString lastError;
+  QString lastError = recovery.isEmpty() ? QString() : recovery.last();
   std::map<QString, QSet<QString>> reserved;
   for (const QString &album : albums) reserved[album];
   const auto filesystem = FileAccess::capture();
@@ -661,26 +870,40 @@ void runDecryption(const QString &root) {
   if (!vault::keysFor(root)) fail(QStringLiteral("This library is locked"));
   FileAccess finishing(FileAccess::snapshot(filesystem));
   const auto currentAlbums = albumsOf(root);
-  for (const QString &album : currentAlbums) recoverJournal(*keys, album);
+  for (const QString &album : currentAlbums)
+    if (const QStringList problems = recoverAlbum(*keys, album, false); !problems.isEmpty()) lastError = problems.last();
   auto finishingTree = album_tree::write(root);
   FileAccess stable(FileAccess::snapshot(filesystem));
   const auto stableAlbums = albumsOf(root);
-  for (const auto &album : stableAlbums)
-    for (const auto &entry : readDir(album)) if (!entry.isDir && constants::isEncryptedName(entry.name))
-      lastError = QStringLiteral("Media changed during decryption; encrypted originals and keys are retained. Retry removal of encryption.");
-  if (!lastError.isEmpty()) {
-    // The vault stays, with its keys, until every file is back; the next attempt continues from here.
-    emitProgress(root, QStringLiteral("incomplete"), done.load(), int(work.size()), lastError);
+  // Only sealed files keep the vault: with none left anywhere every photo is plain again and nothing needs the keys,
+  // whatever went wrong on the way. While one is left, the vault stays with its keys and the next attempt continues.
+  const QStringList leftovers = decryptLeftovers(*keys, root, stableAlbums);
+  if (const QStringList sealed = sealedFilesUnder(root); !sealed.isEmpty()) {
+    const QString reason = !leftovers.isEmpty() ? leftovers.last() : !lastError.isEmpty() ? lastError : QStringLiteral("%1 changed during decryption").arg(QDir(root).relativeFilePath(sealed.first()));
+    emitProgress(root, QStringLiteral("incomplete"), done.load(), int(work.size()),
+                 QStringLiteral("%1 encrypted files remain (%2); encrypted originals and keys are retained. Retry removal of encryption.").arg(sealed.size()).arg(reason));
     return;
   }
+  if (!lastError.isEmpty()) qWarning("Encryption removed; on the way: %s", qUtf8Printable(lastError));
   for (const QString &album : stableAlbums)
     if (exists(databaseOf(album))) {
       auto [moving, guard] = metadata::lockMetadataForMoveWithTree({album}, *finishingTree);
       album_db::reseal(databaseOf(album), false);
     }
-  if (loadVault(root).id != keys->id) fail(QStringLiteral("Vault identity changed during removal; preserving its file"));
-  for (const vault::Slot &slot : file.keySlots) factors::forget(slot.kind, slot.params);
-  removeFile(path::join(root, vault::kVaultFile));
+  {
+    std::lock_guard lock(vaultFileMutex);
+    const vault::VaultFile last = loadVault(root);
+    if (last.id != keys->id) fail(QStringLiteral("Vault identity changed during removal; preserving its file"));
+    // The vault file goes first: kept with its factors forgotten, it would ask for credentials that no longer exist.
+    removeFile(path::join(root, vault::kVaultFile));
+    for (const vault::Slot &slot : last.keySlots) {
+      try {
+        factors::forget(slot.kind, slot.params);
+      } catch (const std::exception &error) {
+        qWarning("Cannot forget the %s factor: %s", qUtf8Printable(slot.kind), error.what());
+      }
+    }
+  }
   vault::forgetRoots();
   catalog::releaseMemory(root);
   vault::lock(root);
@@ -693,6 +916,14 @@ void runDecryption(const QString &root) {
 
 // One pass per root at a time; a request during a pass runs it once more afterwards, for files that arrived meanwhile.
 std::map<QString, std::function<void()>> again;
+// Roots locked during their pass. A pass stopped halfway leaves files half converted; the keys go when it ends, while
+// the window is locked at once and shows nothing of the root.
+QSet<QString> lockAfterPass;
+void dropKeys(const QString &root) {
+  preload::dropPreloadForPath(root);
+  catalog::releaseMemory(root);
+  vault::lock(root);
+}
 void inBackground(const QString &root, std::function<void()> work) {
   {
     std::lock_guard lock(passMutex);
@@ -715,6 +946,7 @@ void inBackground(const QString &root, std::function<void()> work) {
       if (!again.count(root) || !vault::keysFor(root)) {
         again.erase(root);
         running.remove(root);
+        if (lockAfterPass.remove(root)) dropKeys(root);
         return;
       }
       work = std::move(again[root]);
@@ -729,9 +961,18 @@ vault::Secret factorSecret(const vault::VaultFile &file, const QString &kind, co
     if (!key) fail(QStringLiteral("This recovery key is mistyped"));
     return *key;
   }
-  const vault::Slot *slot = slotFor(file, kind);
-  if (!slot) fail(QStringLiteral("This second factor is not set up for this library"));
-  return factors::secret(kind, slot->params, reason, pin);
+  const auto slots = slotsFor(file, kind);
+  if (slots.empty()) fail(QStringLiteral("This second factor is not set up for this library"));
+  QString first;
+  for (const vault::Slot *slot : slots) {
+    try {
+      return factors::secret(kind, slot->params, reason, pin);
+    } catch (const Error &error) {
+      if (promptAnswered(error.message())) throw;
+      if (first.isEmpty()) first = error.message();
+    }
+  }
+  fail(first);
 }
 
 QJsonObject finishUnlock(const QString &root, const vault::VaultFile &file, const vault::Secret &p, const QString &kind, const vault::Secret &s) {
@@ -741,6 +982,10 @@ QJsonObject finishUnlock(const QString &root, const vault::VaultFile &file, cons
   {
     std::lock_guard lock(passwordsMutex);
     passwords[root] = p;
+  }
+  {
+    std::lock_guard lock(passMutex);
+    lockAfterPass.remove(root);
   }
   // Leftovers of a crash, and files copied in while the root was locked, are encrypted now.
   inBackground(root, [root, decrypting = file.state == QLatin1String("decrypting")] { if (decrypting) runDecryption(root); else runEncryption(root); });
@@ -759,7 +1004,8 @@ QJsonObject status(const QString &root) {
   if (!file) return {{QStringLiteral("vault"), false}, {QStringLiteral("nested"), vault::isVaultPath(root)}};
   QJsonArray kinds, pinKinds;
   for (const vault::Slot &slot : file->keySlots) {
-    if (slot.kind == QLatin1String("recovery")) continue;
+    // Several computers may hold a slot of the same kind; the unlock screen offers the kind once.
+    if (slot.kind == QLatin1String("recovery") || kinds.contains(slot.kind)) continue;
     kinds.append(slot.kind);
     if (slot.kind == QLatin1String("tpm2") || slot.params.value(QLatin1String("pin")).toBool()) pinKinds.append(slot.kind);
   }
@@ -768,7 +1014,12 @@ QJsonObject status(const QString &root) {
     std::lock_guard lock(passwordsMutex);
     resumable = passwords.count(root) > 0;
   }
-  return {{QStringLiteral("vault"), true}, {QStringLiteral("locked"), !vault::keysFor(root)}, {QStringLiteral("state"), file->state}, {QStringLiteral("factors"), kinds}, {QStringLiteral("pinFactors"), pinKinds}, {QStringLiteral("resumable"), resumable}};
+  bool locked;
+  {
+    std::lock_guard lock(passMutex);
+    locked = !vault::keysFor(root) || lockAfterPass.contains(root);
+  }
+  return {{QStringLiteral("vault"), true}, {QStringLiteral("locked"), locked}, {QStringLiteral("state"), file->state}, {QStringLiteral("factors"), kinds}, {QStringLiteral("pinFactors"), pinKinds}, {QStringLiteral("resumable"), resumable}};
 }
 
 bool backgroundPassActive(const QString &root) {
@@ -792,7 +1043,10 @@ QJsonObject setup(const QString &root, const QString &password, const QStringLis
   for (const QString &album : album::walkAlbumPaths(root))
     if (entryExists(path::join(album, vault::kVaultFile))) fail(QStringLiteral("Initialize each root separately; nested vault found"));
   if (vault::VaultFile::load(root)) fail(QStringLiteral("This root is already encrypted"));
-  for (const QString &album : albumsOf(root)) media_move::recoverAlbum(album);
+  for (const QString &album : albumsOf(root)) {
+    media_delete::recoverAlbum(album);
+    media_move::recoverAlbum(album);
+  }
   if (password.size() < 8) fail(QStringLiteral("The password is too short"));
   if (factorKinds.isEmpty()) fail(QStringLiteral("Choose a second factor"));
   if (!decoyPassword.isEmpty() && decoyPassword == password) fail(QStringLiteral("The decoy password must differ from the password"));
@@ -805,6 +1059,7 @@ QJsonObject setup(const QString &root, const QString &password, const QStringLis
   const vault::Secret p = vault::argon2id(password.toUtf8(), file.salt, file.memoryKiB, file.passes);
   for (const QString &kind : factorKinds) {
     factors::Enrollment enrolled = factors::enroll(kind, reason, pin);
+    if (const QString tag = deviceBound(kind) ? deviceTag(file.id) : QString(); !tag.isEmpty()) enrolled.params.insert(kDeviceParam, tag);
     file.keySlots.push_back({kind, enrolled.params, vault::seal(vault::slotKey(p, kind, enrolled.secret), master.bytes(), file.id.toUtf8())});
   }
   const QString recovery = vault::newRecoveryKey();
@@ -853,9 +1108,16 @@ QJsonObject resume(const QString &root, const QString &kind, const QString &reas
 }
 
 void lock(const QString &root) {
-  preload::dropPreloadForPath(root);
-  catalog::releaseMemory(root);
-  vault::lock(root);
+  {
+    std::lock_guard guard(passMutex);
+    if (running.contains(root)) {
+      lockAfterPass.insert(root);
+      preload::dropPreloadForPath(root);
+      catalog::releaseMemory(root);
+      return;
+    }
+  }
+  dropKeys(root);
 }
 
 void lockAll() {
@@ -881,7 +1143,7 @@ void decrypt(const QString &root) {
 void addFactor(const QString &root, const QString &kind, const QString &reason, const QString &pin) {
   const auto keys = vault::keysFor(root);
   if (!keys) fail(QStringLiteral("This library is locked"));
-  vault::VaultFile file = loadVault(root);
+  loadVault(root);
   vault::Secret p;
   {
     std::lock_guard lock(passwordsMutex);
@@ -890,13 +1152,28 @@ void addFactor(const QString &root, const QString &kind, const QString &reason, 
     p = it->second;
   }
   factors::Enrollment enrolled = factors::enroll(kind, reason, pin);
-  // A factor of the same kind belonged to a key that no longer works (new fingerprints, another computer).
-  std::vector<vault::Slot> kept;
-  for (const vault::Slot &slot : file.keySlots)
-    if (slot.kind != kind) kept.push_back(slot);
-  kept.push_back({kind, enrolled.params, vault::seal(vault::slotKey(p, kind, enrolled.secret), keys->master.bytes(), file.id.toUtf8())});
-  file.keySlots = kept;
-  file.save(root);
+  const QString tag = deviceBound(kind) ? deviceTag(keys->id) : QString();
+  if (!tag.isEmpty()) enrolled.params.insert(kDeviceParam, tag);
+  std::vector<vault::Slot> replaced;
+  updateVault(root, keys->id, [&](vault::VaultFile &file) {
+    // The slot being replaced belonged to a key that no longer works here (new fingerprints, a reset TPM). A key in
+    // this computer replaces only this computer's slot: other computers' and untagged ones of earlier releases may
+    // still work where they were made. A security key moves between computers; its new slot replaces the old one.
+    std::vector<vault::Slot> kept;
+    for (const vault::Slot &slot : file.keySlots) {
+      if (slot.kind == kind && (!deviceBound(kind) || tagOf(slot) == tag)) replaced.push_back(slot);
+      else kept.push_back(slot);
+    }
+    kept.push_back({kind, enrolled.params, vault::seal(vault::slotKey(p, kind, enrolled.secret), keys->master.bytes(), file.id.toUtf8())});
+    file.keySlots = kept;
+  });
+  for (const vault::Slot &slot : replaced) {
+    try {
+      factors::forget(slot.kind, slot.params);
+    } catch (const std::exception &error) {
+      qWarning("Cannot forget the replaced %s factor: %s", qUtf8Printable(slot.kind), error.what());
+    }
+  }
 }
 
 bool verifyPassword(const QString &root, const QString &password) {

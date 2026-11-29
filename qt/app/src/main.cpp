@@ -10,6 +10,7 @@
 #endif
 #include "qatrace.h"
 #include "theme.h"
+#include "secure_media.h"
 #include "window.h"
 #include <cstdio>
 #include "widgets.h"
@@ -80,6 +81,7 @@ static int run(int argc, char **argv) {
     qaTrace("legacy-discovery", legacy);
   }
   QDir().mkpath(profile);
+  SecureMedia::removeStaleExports();
   MainWindow window(profile, root, legacy);
   window.show();
 #ifdef ROOM237_QA

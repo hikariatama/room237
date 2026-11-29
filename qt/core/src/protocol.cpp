@@ -172,10 +172,17 @@ void enrich(QJsonValue &value) {
   }
 }
 
-// Media added to an unlocked encrypted root are encrypted by a background pass.
+// Media added to an unlocked encrypted root are encrypted by a background pass. While encryption is being removed
+// they stay plain: a pass here would turn the root back to encrypting halfway through.
 void encryptArrivals(const QString &album) {
   const auto root = vault::vaultRoot(album);
-  if (root && vault::keysFor(*root)) vault_ops::encrypt(*root);
+  if (!root || !vault::keysFor(*root)) return;
+  try {
+    if (const auto file = vault::VaultFile::load(*root); !file || file->state == QLatin1String("decrypting")) return;
+  } catch (const Error &) {
+    return;
+  }
+  vault_ops::encrypt(*root);
 }
 
 QJsonValue run(const QString &method, const QJsonObject &p) {

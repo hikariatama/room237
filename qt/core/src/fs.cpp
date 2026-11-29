@@ -875,8 +875,13 @@ bool FileLock::ownsPath(const QString &p) const {
 
 bool validFileName(const QString &name) {
   if (name.isEmpty() || name == QLatin1String(".") || name == QLatin1String("..")) return false;
+  // ':' and '\\' are ordinary name characters on macOS and Linux; on Windows they select a stream or a directory.
   for (QChar c : name)
-    if (c == QLatin1Char('/') || c == QLatin1Char('\\') || c == QLatin1Char(':') || c == QChar(0)) return false;
+    if (c == QChar(0) || path::isSeparator(c)
+#ifdef Q_OS_WIN
+        || c == QLatin1Char(':')
+#endif
+    ) return false;
   return true;
 }
 void validateFileName(const QString &name) {

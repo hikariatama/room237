@@ -104,6 +104,10 @@ protected:
   void mousePressEvent(QMouseEvent *event) override;
   void mouseDoubleClickEvent(QMouseEvent *event) override;
 private:
+  // Whether a press at `pos` (window coordinates) is on the title bar rather than on a control.
+  bool titleDragAt(const QPoint &pos) const;
+  bool handleTitlePress(QMouseEvent *event);
+  quint64 titlePressStamp_ = 0;
 #ifdef ROOM237_QA
   friend class QaDriver;
   QFileDialog *qaRootDialog_ = nullptr;
@@ -143,6 +147,7 @@ private:
   void offerEncryption();
   void startHardeningSetup();
   void removeEncryption();
+  void resumeEncryption();
   void replaceFactor();
   void onVaultProgress(const QJsonObject &progress);
   // The open root is left or locked: its pass reports no more, so its screen and toasts stop waiting for it.

@@ -26,8 +26,16 @@ esac || { echo "$TARGET cannot be bootstrapped on $host" >&2; exit 2; }
 if [[ $TARGET == linux || $TARGET == windows ]]; then
   export DEBIAN_FRONTEND=noninteractive
   mapfile -t packages < <(grep -v '^#' "$HERE/apt-packages.txt")
-  apt-get update -q
-  apt-get install -y -q --no-install-recommends "${packages[@]}"
+  # The Ubuntu mirrors fail now and then from GitHub-hosted runners (apt-get exits with 100); retry before giving up.
+  apt_opts=(-q -o Acquire::Retries=5 -o Acquire::http::Timeout=60)
+  for attempt in 1 2 3; do
+    if apt-get "${apt_opts[@]}" update && apt-get "${apt_opts[@]}" install -y --no-install-recommends "${packages[@]}"; then
+      break
+    fi
+    (( attempt < 3 )) || { echo "apt-get failed $attempt times" >&2; exit 100; }
+    echo "apt-get failed (attempt $attempt), retrying in $((attempt * 30)) s" >&2
+    sleep $((attempt * 30))
+  done
   dpkg-query -W -f '${Package}=${Version}\n' "${packages[@]}" > "$ROOT/apt-installed.txt"
 fi
 

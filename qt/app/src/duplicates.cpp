@@ -228,6 +228,8 @@ void DuplicatesView::clear() {
   total_ = filesTotal_ = 0;
   signature_.clear();
   hover_ = confirm_ = {};
+  // An open preview belongs to the review being left; it would come back with the next one.
+  if (!preview_->isHidden()) preview_->finish();
   verticalScrollBar()->setValue(0);
   footer_->hide();
   relayout();
