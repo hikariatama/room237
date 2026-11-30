@@ -170,12 +170,13 @@ void Connection::busyTimeout(int ms) { check(db_, sqlite3_busy_timeout(db_, ms))
 qint64 Connection::lastInsertRowid() const { return sqlite3_last_insert_rowid(db_); }
 qint64 Connection::changes() const { return sqlite3_changes64(db_); }
 void Connection::progressHandler(int instructions, std::function<bool()> handler) {
-  progress_ = std::move(handler);
-  if (!progress_) {
+  if (!handler) {
     sqlite3_progress_handler(db_, 0, nullptr, nullptr);
+    progress_.reset();
     return;
   }
-  sqlite3_progress_handler(db_, instructions, [](void *data) -> int { return (*static_cast<std::function<bool()> *>(data))() ? 1 : 0; }, &progress_);
+  progress_ = std::make_unique<std::function<bool()>>(std::move(handler));
+  sqlite3_progress_handler(db_, instructions, [](void *data) -> int { return (*static_cast<std::function<bool()> *>(data))() ? 1 : 0; }, progress_.get());
 }
 void Connection::scalarFunction(const char *name, int args, std::function<Value(const std::vector<Value> &)> function) {
   functions_.push_back(std::make_unique<std::function<Value(const std::vector<Value> &)>>(std::move(function)));

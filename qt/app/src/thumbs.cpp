@@ -210,6 +210,7 @@ void ThumbPipeline::clear() {
     std::lock_guard lock(mutex_);
     queue_.clear();
     missingEpoch_++;
+    clearEpoch_++;
   }
   cache_.clear();
   missing_.clear();
@@ -220,6 +221,7 @@ void ThumbPipeline::work() {
   for (;;) {
     ThumbRequest request;
     quint64 epoch = 0;
+    quint64 clearEpoch = 0;
     {
       std::unique_lock lock(mutex_);
       wake_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
@@ -232,6 +234,7 @@ void ThumbPipeline::work() {
       }
       if (request.key.isEmpty()) continue;
       epoch = missingEpoch_;
+      clearEpoch = clearEpoch_;
     }
     QImage image = decodeThumbnail(request.path, request.size, request.height);
     const bool isMissing = image.isNull();
@@ -239,11 +242,16 @@ void ThumbPipeline::work() {
     {
       std::lock_guard lock(mutex_);
       inFlight_.erase(request.key.toStdString());
+      if (stopping_ || clearEpoch != clearEpoch_) continue;
     }
-    QMetaObject::invokeMethod(this, [this, key = request.key, image, isMissing, epoch] { deliver(key, image, isMissing, epoch); }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(this, [this, key = request.key, image, isMissing, epoch, clearEpoch] { deliver(key, image, isMissing, epoch, clearEpoch); }, Qt::QueuedConnection);
   }
 }
-void ThumbPipeline::deliver(const QString &key, const QImage &image, bool isMissing, quint64 epoch) {
+void ThumbPipeline::deliver(const QString &key, const QImage &image, bool isMissing, quint64 epoch, quint64 clearEpoch) {
+  {
+    std::lock_guard lock(mutex_);
+    if (clearEpoch != clearEpoch_) return;
+  }
   if (isMissing) {
     bool stale;
     {

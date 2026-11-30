@@ -95,21 +95,31 @@ quint64 clearRoom237Artifacts(const QString &root) {
     {
       auto guard = metadata::lockMetadataForWrite({dir});
       const QString metaDir = path::join(dir, metadata::kMetaDir);
-      if (exists(metaDir)) {
+      if (isDir(metaDir)) {
         try {
-          removeTree(metaDir);
-          ++cleared;
+          auto dirCap = library.descend(path::relative(dir, root)).optionalChild(metadata::kMetaDir);
+          if (dirCap) {
+            bool removedAny = false;
+            for (const DirEntry &entry : dirCap->entries()) {
+              if (entry.name == QLatin1String(".lock")) continue;
+              dirCap->removeEntry(entry.name);
+              removedAny = true;
+            }
+            if (removedAny) ++cleared;
+          }
         } catch (const Error &e) {
-          qWarning("failed to remove %s: %s", qUtf8Printable(metaDir), qUtf8Printable(e.message()));
+          qWarning("failed to clear %s: %s", qUtf8Printable(metaDir), qUtf8Printable(e.message()));
         }
       }
-      const QString legacy = path::join(dir, QStringLiteral(".room237-meta.json"));
-      if (exists(legacy)) {
-        try {
-          removeFile(legacy);
-          ++cleared;
-        } catch (const Error &e) {
-          qWarning("failed to remove %s: %s", qUtf8Printable(legacy), qUtf8Printable(e.message()));
+      for (const char *legacyName : {".room237-meta.json", ".room237-metadata.lock", ".room237-inventory.lock", ".room237-duplicates.lock"}) {
+        const QString legacy = path::join(dir, QLatin1String(legacyName));
+        if (entryExists(legacy)) {
+          try {
+            removeFile(legacy);
+            ++cleared;
+          } catch (const Error &e) {
+            qWarning("failed to remove %s: %s", qUtf8Printable(legacy), qUtf8Printable(e.message()));
+          }
         }
       }
       // A thumbnail worker persists metadata while holding its preview lock. Release metadata locks before waiting on

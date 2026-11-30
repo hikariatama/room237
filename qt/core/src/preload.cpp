@@ -9,22 +9,25 @@
 #include "settings.h"
 #include "thumb.h"
 #include "util.h"
+#include "vault_ops.h"
 
 #include <QHash>
 #include <QJsonObject>
 #include <QSet>
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <limits>
 #include <map>
+#include <set>
 #include <thread>
+#include <vector>
 
 namespace core::preload {
 
 namespace {
-constexpr size_t kMaxPendingMedia = 512;
-constexpr size_t kCatalogPage = 256;
-
 // Pending tasks indexed by path and scheduling order. Promotion does not scan the backlog or leave stale queue
 // entries behind. High priority keeps front-insertion order; background tasks keep FIFO order.
 template <typename T> class PendingTasks {
@@ -106,25 +109,49 @@ private:
   quint64 sequence_ = 0;
 };
 
+std::atomic<bool> shuttingDown{false};
+std::mutex lifecycleMutex;
+std::condition_variable lifecycleCv;
+size_t activeWorkers = 0;
+
+struct WorkerLease {
+  WorkerLease() {
+    std::lock_guard lock(lifecycleMutex);
+    ++activeWorkers;
+  }
+  ~WorkerLease() {
+    std::lock_guard lock(lifecycleMutex);
+    if (activeWorkers > 0) --activeWorkers;
+    lifecycleCv.notify_all();
+  }
+};
+
 void tryEmitEnd();
 
 template <typename T> class WorkQueue {
 public:
   bool enqueue(const QString &path, T data, TaskPriority priority) {
-    std::unique_lock lock(mutex);
-    const size_t capacity = priority == TaskPriority::High ? kMaxPendingMedia + kCatalogPage : kMaxPendingMedia;
-    while (queue.size() >= capacity && !queue.contains(path)) {
-      if (priority == TaskPriority::High) return false;
-      cv.wait_for(lock, std::chrono::milliseconds(100));
-    }
-    if (inProgress.contains(path)) return false;
+    std::lock_guard lock(mutex);
+    if (shuttingDown.load() || inProgress.contains(path)) return false;
     if (!queue.enqueue(path, std::move(data), priority)) return false;
     cv.notify_all();
     return true;
   }
-  std::pair<QString, T> nextTaskBlocking(const std::function<size_t()> &limit) {
+  size_t enqueueBatch(std::vector<std::pair<QString, T>> items, TaskPriority priority) {
+    std::lock_guard lock(mutex);
+    if (shuttingDown.load()) return 0;
+    size_t added = 0;
+    for (auto &[path, data] : items) {
+      if (inProgress.contains(path)) continue;
+      if (queue.enqueue(path, std::move(data), priority)) ++added;
+    }
+    if (added) cv.notify_all();
+    return added;
+  }
+  std::optional<std::pair<QString, T>> nextTaskBlocking(const std::function<size_t()> &limit) {
     std::unique_lock lock(mutex);
     for (;;) {
+      if (shuttingDown.load()) return std::nullopt;
       if (!queue.empty() && size_t(inProgress.size()) < std::max<size_t>(limit(), 1)) {
         auto task = *queue.popFront();
         inProgress.insert(task.first);
@@ -139,11 +166,11 @@ public:
     {
       std::lock_guard lock(mutex);
       inProgress.remove(path);
-      if (retry) queue.enqueue(path, std::move(*retry), TaskPriority::Low);
+      if (retry && !shuttingDown.load()) queue.enqueue(path, std::move(*retry), TaskPriority::Low);
       idle = queue.empty() && inProgress.isEmpty();
     }
     cv.notify_all();
-    if (idle) tryEmitEnd();
+    if (idle && !shuttingDown.load()) tryEmitEnd();
   }
   bool hasWork() {
     std::lock_guard lock(mutex);
@@ -176,7 +203,7 @@ struct ThumbTask {
 };
 struct Unit {};
 
-// Never destroyed: detached workers wait on these, and glibc blocks destroying a condition variable with waiters.
+// Never destroyed: worker threads may wait on these during normal process lifetime; shutdown() wakes and drains them.
 WorkQueue<ThumbTask> &thumbWork = *new WorkQueue<ThumbTask>;
 WorkQueue<Unit> &metaWork = *new WorkQueue<Unit>;
 
@@ -204,29 +231,22 @@ const char *stageName(Stage stage) {
   }
 }
 
-// Media of the albums the preloader has been given: a quick count when an album is queued, made exact once its pass
-// has looked at every file.
-struct AlbumPlan {
-  size_t planned = 0, scanned = 0;
-};
-std::mutex planMutex;
-QHash<QString, AlbumPlan> plan;
-
 std::mutex queueMutex;
 std::deque<QString> preloadQueue;
 std::mutex preloadedMutex;
 QHash<QString, QString> preloaded;
-std::atomic<bool> preloaderRunning {false};
+std::atomic<bool> preloaderRunning{false};
 std::mutex cancelMutex;
 std::optional<std::pair<QString, std::shared_ptr<std::atomic<bool>>>> currentCancel;
-std::atomic<size_t> doneThumbs {0}, doneMeta {0}, conversionsTotal {0}, conversionsDone {0};
-std::atomic<quint8> currentStageValue {quint8(Stage::Idle)};
+std::atomic<size_t> doneThumbs{0}, doneMeta{0}, conversionsTotal{0}, conversionsDone{0};
+std::atomic<quint8> currentStageValue{quint8(Stage::Idle)};
 std::mutex hashAlbumsMutex;
 QSet<QString> thumbHashAlbums;
-std::atomic<bool> eventsOn {false};
+QSet<QString> pendingHashCandidates;
+std::atomic<bool> eventsOn{false};
 std::mutex emitMutex;
 std::optional<Clock::time_point> lastEmit;
-std::atomic<bool> allowOpen {false};
+std::atomic<bool> allowOpen{false};
 std::mutex rootMutex;
 std::optional<QString> activeRoot;
 
@@ -238,57 +258,9 @@ bool outsideRoot(const QString &path) {
   const auto r = root();
   return r && !path::startsWith(path, *r);
 }
-
-size_t quickMediaCount(const QString &dir) {
-  try {
-    size_t count = 0;
-    for (const DirEntry &entry : readDir(dir))
-      if (entry.isFile && constants::isMedia(entry.name)) ++count;
-    return count;
-  } catch (const Error &) {
-    return 0;
-  }
-}
-void planQueued() {
-  std::vector<QString> queued;
-  {
-    std::lock_guard lock(queueMutex);
-    queued.assign(preloadQueue.begin(), preloadQueue.end());
-  }
-  std::vector<QString> missing;
-  {
-    std::lock_guard lock(planMutex);
-    for (const QString &dir : queued)
-      if (!plan.contains(dir)) missing.push_back(dir);
-  }
-  if (missing.empty()) return;
-  std::vector<std::pair<QString, size_t>> counted;
-  for (const QString &dir : missing) counted.emplace_back(dir, quickMediaCount(dir));
-  std::lock_guard lock(planMutex);
-  for (const auto &[dir, planned] : counted)
-    if (!plan.contains(dir)) plan.insert(dir, {planned, 0});
-}
-void planScanned(const QString &dir, size_t files) {
-  std::lock_guard lock(planMutex);
-  if (auto it = plan.find(dir); it != plan.end()) it->scanned += files;
-}
-void planSettle(const QString &dir) {
-  std::lock_guard lock(planMutex);
-  if (auto it = plan.find(dir); it != plan.end()) it->planned = it->scanned;
-}
-struct Totals {
-  size_t planned = 0, scanned = 0;
-  bool pending = false;
-};
-Totals planTotals() {
-  std::lock_guard lock(planMutex);
-  Totals t;
-  for (const AlbumPlan &entry : plan) {
-    t.planned += std::max(entry.planned, entry.scanned);
-    t.scanned += entry.scanned;
-  }
-  t.pending = t.scanned < t.planned;
-  return t;
+bool rootConverting() {
+  const auto r = root();
+  return r && vault_ops::backgroundPassActive(*r);
 }
 
 std::pair<size_t, size_t> combinedTotals() {
@@ -303,30 +275,30 @@ size_t activeActions() {
   return (convTotal > convDone ? convTotal - convDone : 0) + thumbWork.outstanding() + metaWork.outstanding();
 }
 QJsonObject progressObject(size_t completed, size_t total) { return {{QStringLiteral("completed"), qint64(completed)}, {QStringLiteral("total"), qint64(total)}}; }
-std::pair<size_t, size_t> plannedProgress(size_t done, size_t outstanding) {
-  const Totals t = planTotals();
-  // Work outside a preload pass, such as a preview asked for by the gallery.
-  if (t.planned == 0) return {done, done + outstanding};
-  const size_t completed = std::min(t.scanned > outstanding ? t.scanned - outstanding : 0, t.planned);
-  return {completed, std::max(t.planned, completed + outstanding)};
-}
 std::pair<size_t, size_t> stageCounts(Stage stage) {
   switch (stage) {
   case Stage::Conversion: return {conversionsDone.load(), conversionsTotal.load()};
-  case Stage::Thumbnails: return plannedProgress(doneThumbs, thumbWork.outstanding());
-  case Stage::Metadata: return plannedProgress(doneMeta, metaWork.outstanding());
+  case Stage::Thumbnails: {
+    const size_t done = doneThumbs.load();
+    return {done, done + thumbWork.outstanding()};
+  }
+  case Stage::Metadata: {
+    const size_t done = doneMeta.load();
+    return {done, done + metaWork.outstanding()};
+  }
   default: return combinedTotals();
   }
 }
 Stage currentStage() {
   const size_t convTotal = conversionsTotal, convDone = conversionsDone;
   if (convTotal > convDone) return Stage::Conversion;
-  if (thumbWork.outstanding() > 0 || (preloaderRunning && planTotals().pending)) return Stage::Thumbnails;
+  if (thumbWork.outstanding() > 0 || preloaderRunning.load()) return Stage::Thumbnails;
   if (metaWork.outstanding() > 0) return Stage::Metadata;
   return Stage::Idle;
 }
 
-void emitProgress(std::optional<Stage> requested) {
+void emitProgress(std::optional<Stage> requested, bool force = false) {
+  if (shuttingDown.load()) return;
   const Stage previous = Stage(currentStageValue.load());
   const Stage stage = requested ? *requested : currentStage();
   currentStageValue = quint8(stage);
@@ -335,7 +307,7 @@ void emitProgress(std::optional<Stage> requested) {
   const auto now = Clock::now();
   {
     std::lock_guard lock(emitMutex);
-    if (!changed && lastEmit && now - *lastEmit < interval) return;
+    if (!force && !changed && lastEmit && now - *lastEmit < interval) return;
     lastEmit = now;
   }
   if (!eventsOn) return;
@@ -356,10 +328,10 @@ void emitProgress(std::optional<Stage> requested) {
 }
 
 void emitHashEvent(size_t completed, size_t total) {
-  if (eventsOn) host::emitEvent(QStringLiteral("hash-progress"), progressObject(completed, total));
+  if (eventsOn && !shuttingDown.load()) host::emitEvent(QStringLiteral("hash-progress"), progressObject(completed, total));
 }
 void emitProcessed(const QString &file, const char *kind) {
-  if (eventsOn) host::emitEvent(QStringLiteral("media-processed"), QJsonObject{{QStringLiteral("path"), file}, {QStringLiteral("kind"), QString::fromLatin1(kind)}});
+  if (eventsOn && !shuttingDown.load()) host::emitEvent(QStringLiteral("media-processed"), QJsonObject{{QStringLiteral("path"), file}, {QStringLiteral("kind"), QString::fromLatin1(kind)}});
 }
 
 std::chrono::seconds hashTaskTimeout(const AdvancedSettings &settings) {
@@ -389,52 +361,34 @@ void resetPreloadState() {
   }
   doneThumbs = doneMeta = conversionsTotal = conversionsDone = 0;
   {
-    std::lock_guard lock(planMutex);
-    plan.clear();
-  }
-  {
     std::lock_guard lock(emitMutex);
     lastEmit.reset();
   }
   {
     std::lock_guard lock(hashAlbumsMutex);
     thumbHashAlbums.clear();
+    pendingHashCandidates.clear();
   }
   currentStageValue = quint8(Stage::Idle);
-  emitProgress(Stage::Idle);
+  emitProgress(Stage::Idle, true);
 }
 
+void startThumbWorker();
+void startMetaWorker();
 void startThumbHashWorker();
 
 bool hashEntryReady(const QString &file, const std::optional<FileMetaEntry> &entry, const HashConfig &config) {
   return entry && entry->hashVersion == config.hashVersion && entry->hashBits.value_or(config.bits) == config.bits && metadata::hashCacheCurrent(file, *entry) && (entry->hashFailed || entry->hash);
 }
 
-bool enqueueHashes(const QStringList &paths, const HashConfig &config, TaskPriority priority, bool emit) {
-  if (paths.isEmpty()) return false;
-  QStringList needed;
-  for (const QString &file : paths) {
-    std::optional<FileMetaEntry> entry;
-    try {
-      entry = metadata::readFileEntry(file);
-    } catch (const Error &) {
-    }
-    if (!metadata::isImageMedia(path::parent(file), path::fileName(file))) continue;
-    if (hashEntryReady(file, entry, config)) continue;
-    needed << file;
-  }
-  if (needed.isEmpty()) return false;
+bool enqueueHashBatch(const QStringList &paths, TaskPriority priority, bool emitEvent) {
+  if (paths.isEmpty() || shuttingDown.load()) return false;
   bool added = false;
-  size_t done, total;
+  size_t done = 0, total = 0;
   {
-    std::unique_lock lock(hashQueue.mutex);
+    std::lock_guard lock(hashQueue.mutex);
     if (hashQueue.queue.empty() && hashQueue.inProgress.isEmpty() && hashQueue.done > 0) hashQueue.done = 0;
-    for (const QString &file : needed) {
-      while (hashQueue.queue.size() >= kMaxPendingMedia && !hashQueue.queue.contains(file)) {
-        if (priority == TaskPriority::High) break;
-        hashQueue.cv.wait_for(lock, std::chrono::milliseconds(100));
-      }
-      if (hashQueue.queue.size() >= kMaxPendingMedia && !hashQueue.queue.contains(file)) continue;
+    for (const QString &file : paths) {
       if (hashQueue.inProgress.contains(file)) continue;
       added |= hashQueue.queue.enqueue(file, Unit{}, priority);
     }
@@ -443,65 +397,85 @@ bool enqueueHashes(const QStringList &paths, const HashConfig &config, TaskPrior
     if (added) hashQueue.cv.notify_all();
   }
   if (added) {
-    if (emit) emitHashEvent(done, total);
+    if (emitEvent) emitHashEvent(done, total);
     startThumbHashWorker();
   }
   return added;
 }
 
 void scheduleThumbHashScan() {
-  static std::atomic<bool> scanning {false};
-  if (scanning.exchange(true)) return;
+  static std::atomic<bool> scanning{false};
+  if (shuttingDown.load() || rootConverting() || scanning.exchange(true)) return;
   std::thread([] {
+    WorkerLease lease;
     setLowPriorityCurrentThread();
+    // Phase 1: gather all pre-collected hash candidates plus any changed-file albums into one finite list.
+    QStringList allCandidates;
+    QSet<QString> seen;
     for (;;) {
-      QString album;
+      if (shuttingDown.load() || rootConverting()) break;
+      QSet<QString> precollected;
+      QStringList albums;
       {
         std::lock_guard lock(hashAlbumsMutex);
-        if (thumbHashAlbums.isEmpty()) break;
-        album = *thumbHashAlbums.begin();
-        thumbHashAlbums.remove(album);
+        precollected.swap(pendingHashCandidates);
+        for (const QString &album : thumbHashAlbums) albums << album;
+        thumbHashAlbums.clear();
       }
+      if (precollected.isEmpty() && albums.isEmpty()) break;
       const HashConfig config = readSettings().hashConfig();
-      QStringList batch;
-      QSet<QString> hidden;
-      try {
-        hidden = metadata::hiddenHeicNames(album);
-      } catch (const Error &) {
-      }
-      try {
-        for (const DirEntry &file : readDir(album)) {
-          const auto r = root();
-          if (!(r && path::startsWith(album, *r))) break;
-          if (file.isFile && metadata::isImageMedia(album, file.name) && !hidden.contains(file.name)) {
-            batch << path::join(album, file.name);
-            if (batch.size() == 32) {
-              enqueueHashes(batch, config, TaskPriority::Low, true);
-              batch.clear();
-            }
-          }
+      for (const QString &file : precollected) {
+        if (shuttingDown.load() || outsideRoot(file) || seen.contains(file)) continue;
+        std::optional<FileMetaEntry> entry;
+        try {
+          entry = metadata::readFileEntry(file);
+        } catch (const Error &) {
         }
-      } catch (const Error &) {
+        if (hashEntryReady(file, entry, config)) continue;
+        seen.insert(file);
+        allCandidates << file;
       }
-      enqueueHashes(batch, config, TaskPriority::Low, true);
+      for (const QString &album : albums) {
+        if (shuttingDown.load() || outsideRoot(album) || !isDir(album)) continue;
+        QSet<QString> hidden;
+        try {
+          hidden = metadata::hiddenHeicNames(album);
+        } catch (const Error &) {
+        }
+        try {
+          album_db::FileReader reader(metadata::albumMetaPath(album));
+          for (const DirEntry &file : readDir(album)) {
+            if (shuttingDown.load() || outsideRoot(album)) break;
+            if (!file.isFile || !metadata::isImageMedia(album, file.name) || hidden.contains(file.name)) continue;
+            const QString filePath = path::join(album, file.name);
+            if (seen.contains(filePath)) continue;
+            const std::optional<FileMetaEntry> entry = reader.get(file.name);
+            if (hashEntryReady(filePath, entry, config)) continue;
+            seen.insert(filePath);
+            allCandidates << filePath;
+          }
+        } catch (const Error &) {
+        }
+      }
+    }
+    // Phase 2: enqueue the entire finite candidate list atomically so hash-progress shows exact totals from 0 / N.
+    if (!allCandidates.isEmpty() && !shuttingDown.load() && !rootConverting()) {
+      enqueueHashBatch(allCandidates, TaskPriority::Low, true);
     }
     scanning = false;
   }).detach();
 }
 
 void tryEmitEnd() {
+  if (shuttingDown.load()) return;
   const bool hashRunning = [] {
     std::lock_guard lock(hashQueue.mutex);
     return !hashQueue.queue.empty() || !hashQueue.inProgress.isEmpty();
   }();
   if (!preloaderRunning && !thumbWork.hasWork() && !metaWork.hasWork() && thumbWork.outstanding() == 0 && metaWork.outstanding() == 0) {
     doneThumbs = doneMeta = 0;
-    {
-      std::lock_guard lock(planMutex);
-      plan.clear();
-    }
     currentStageValue = quint8(Stage::Idle);
-    emitProgress(Stage::Idle);
+    emitProgress(Stage::Idle, true);
     if (!hashRunning) scheduleThumbHashScan();
   }
 }
@@ -512,48 +486,48 @@ void queueAlbumForHashing(const QString &dir) {
   thumbHashAlbums.insert(dir);
 }
 
-void preloadDir(const QString &dir, const std::shared_ptr<std::atomic<bool>> &cancel) {
+struct DiscoveredWork {
+  std::vector<std::pair<QString, ThumbTask>> thumbs;
+  std::vector<std::pair<QString, Unit>> meta;
+  QStringList hashes;
+};
+
+void discoverDir(const QString &dir, const std::shared_ptr<std::atomic<bool>> &cancel, const AdvancedSettings &settings, DiscoveredWork &out) {
   if (!isDir(dir)) {
     qInfo("skip preload for missing album %s", qUtf8Printable(dir));
     return;
   }
   media_delete::recoverAlbum(dir);
-  if (outsideRoot(dir)) return;
+  if (shuttingDown.load() || outsideRoot(dir) || rootConverting()) return;
   const QString thumbDir = path::join(dir, thumb::kThumbDir);
   // One level only: an album deleted from outside must stay deleted.
   createDerivedDir(thumbDir);
   thumb::removeLegacyPreviewLocks(thumbDir);
   metadata::prepareDatabase(dir);
-  album_db::FileReader reader(path::join(dir, QStringLiteral(".room237-metadata/album.sqlite")));
-  const AdvancedSettings settings = readSettings();
+  album_db::FileReader reader(metadata::albumMetaPath(dir));
   const QString version = settings.thumbVersion();
+  const HashConfig hashConfig = settings.hashConfig();
   const QSet<QString> hidden = metadata::hiddenHeicNames(dir);
-  // Files are reported to the plan after their tasks are queued, so progress never runs ahead of the queues.
-  size_t unreported = 0;
   for (const DirEntry &file : readDir(dir)) {
-    if (*cancel) {
-      planScanned(dir, unreported);
-      return;
-    }
+    if (*cancel || shuttingDown.load() || rootConverting()) return;
     if (!file.isFile) continue;
     const QString filePath = path::join(dir, file.name);
     if (path::hasExtension(filePath, {"heic"}) && hidden.contains(file.name)) continue;
     if (!constants::isMedia(filePath)) continue;
     const std::optional<FileMetaEntry> cached = reader.get(file.name);
     const bool thumbStale = !(cached && thumb::cachedPreviewsCurrent(filePath, thumbDir, *cached, version));
-    if (thumbStale) enqueueThumbTask(filePath, thumbDir, true, TaskPriority::Low);
+    if (thumbStale) out.thumbs.emplace_back(filePath, ThumbTask{thumbDir});
     // A file whose preview was made from bytes of the same time and size (a copied or restored library) is checked by
     // its preview task, which keeps the stored metadata when the bytes match and asks for extraction when not.
     const bool sameContentCandidate = thumbStale && cached && cached->thumbVersion == version && cached->thumbSourceHash && cached->thumbSourceRevision &&
                                       cached->thumbSourceRevision->section(QLatin1Char('-'), 0, 1) == metadata::sourceRevision(filePath).value_or(QString()).section(QLatin1Char('-'), 0, 1);
-    if (!sameContentCandidate && !(cached && metadata::metadataCacheCurrentWithSettings(filePath, *cached, settings))) enqueueMetaTask(filePath, true, TaskPriority::Low);
-    if (++unreported == 64) {
-      planScanned(dir, unreported);
-      unreported = 0;
-      emitProgress(std::nullopt);
+    if (!sameContentCandidate && !(cached && metadata::metadataCacheCurrentWithSettings(filePath, *cached, settings))) {
+      out.meta.emplace_back(filePath, Unit{});
+    }
+    if (metadata::isImageMedia(dir, file.name) && !hashEntryReady(filePath, cached, hashConfig)) {
+      out.hashes << filePath;
     }
   }
-  planScanned(dir, unreported);
 }
 
 // A file moved, deleted or rewritten while it was processed did not fail: its new state is processed on its own.
@@ -567,7 +541,8 @@ bool sourceUnchanged(const QString &file, const std::optional<QString> &source) 
 }
 
 void startThumbWorker() {
-  const size_t desired = std::max<quint32>(readSettings().preload.thumbWorkers, 1);
+  if (shuttingDown.load()) return;
+  const size_t desired = std::clamp<size_t>(readSettings().preload.thumbWorkers, 1, 32);
   for (;;) {
     {
       std::lock_guard lock(thumbWork.mutex);
@@ -575,12 +550,16 @@ void startThumbWorker() {
       ++thumbWork.startedWorkers;
     }
     std::thread([] {
+      WorkerLease lease;
       setLowPriorityCurrentThread();
       metadata::BackgroundMetadataWrites background;
       for (;;) {
-        auto [file, task] = thumbWork.nextTaskBlocking([] { return size_t(readSettings().preload.thumbWorkers); });
+        auto next = thumbWork.nextTaskBlocking([] { return std::clamp<size_t>(readSettings().preload.thumbWorkers, 1, 32); });
+        if (!next) return;
+        auto [file, task] = std::move(*next);
         const AdvancedSettings settings = readSettings();
-        if (outsideRoot(file) || metadata::isThumbFailed(file)) {
+        if (outsideRoot(file) || rootConverting() || !isFile(file) || metadata::isThumbFailed(file)) {
+          ++doneThumbs;
           thumbWork.markDone(file);
           emitProgress(std::nullopt);
           continue;
@@ -588,7 +567,6 @@ void startThumbWorker() {
         const auto source = metadata::sourceRevision(file);
         try {
           thumb::ensureThumbWithSettings(file, task.thumbDir, settings);
-          ++doneThumbs;
           emitProcessed(file, "thumbnail");
         } catch (const std::exception &e) {
           if (!sourceUnchanged(file, source)) {
@@ -602,21 +580,27 @@ void startThumbWorker() {
             }
           }
         }
-        // Metadata left to this task (see preloadDir) is extracted when the stored one did not carry over.
+        // Metadata left to this task (see discoverDir) is extracted when the stored one did not carry over.
         try {
-          if (const auto entry = metadata::readFileEntry(file); isFile(file) && !(entry && metadata::metadataCacheCurrentWithSettings(file, *entry, settings))) enqueueMetaTask(file, false, TaskPriority::Low);
+          if (!shuttingDown.load() && !rootConverting()) {
+            if (const auto entry = metadata::readFileEntry(file); isFile(file) && !(entry && metadata::metadataCacheCurrentWithSettings(file, *entry, settings))) {
+              enqueueMetaTask(file, false, TaskPriority::Low);
+            }
+          }
         } catch (const std::exception &) {
         }
-        const bool retry = settings.processingVersion() != readSettings().processingVersion();
+        const bool retry = !shuttingDown.load() && settings.processingVersion() != readSettings().processingVersion();
+        if (!retry) ++doneThumbs;
         thumbWork.markDone(file, retry ? std::optional(task) : std::nullopt);
-        emitProgress(Stage::Thumbnails);
+        emitProgress(std::nullopt);
       }
     }).detach();
   }
 }
 
 void startMetaWorker() {
-  const size_t desired = std::max<quint32>(readSettings().preload.metaWorkers, 1);
+  if (shuttingDown.load()) return;
+  const size_t desired = std::clamp<size_t>(readSettings().preload.metaWorkers, 1, 32);
   for (;;) {
     {
       std::lock_guard lock(metaWork.mutex);
@@ -624,11 +608,16 @@ void startMetaWorker() {
       ++metaWork.startedWorkers;
     }
     std::thread([] {
+      WorkerLease lease;
       setLowPriorityCurrentThread();
       metadata::BackgroundMetadataWrites background;
       for (;;) {
-        auto [file, unit] = metaWork.nextTaskBlocking([] { return size_t(readSettings().preload.metaWorkers); });
-        if (outsideRoot(file) || metadata::isMetaFailed(file)) {
+        auto next = metaWork.nextTaskBlocking([] { return std::clamp<size_t>(readSettings().preload.metaWorkers, 1, 32); });
+        if (!next) return;
+        auto [file, unit] = std::move(*next);
+        Q_UNUSED(unit);
+        if (outsideRoot(file) || rootConverting() || !isFile(file) || metadata::isMetaFailed(file)) {
+          ++doneMeta;
           metaWork.markDone(file);
           emitProgress(std::nullopt);
           continue;
@@ -638,7 +627,6 @@ void startMetaWorker() {
         const QString version = settings.processingVersion();
         try {
           metadata::getFileMetadataCachedWithSettings(file, settings);
-          ++doneMeta;
           emitProcessed(file, "metadata");
         } catch (const std::exception &e) {
           if (!sourceUnchanged(file, source)) {
@@ -651,19 +639,21 @@ void startMetaWorker() {
             }
           }
         }
-        const bool retry = version != readSettings().processingVersion();
+        const bool retry = !shuttingDown.load() && version != readSettings().processingVersion();
+        if (!retry) ++doneMeta;
         metaWork.markDone(file, retry ? std::optional(Unit{}) : std::nullopt);
-        emitProgress(Stage::Metadata);
+        emitProgress(std::nullopt);
       }
     }).detach();
   }
 }
 
-std::tuple<QString, Clock::time_point, AdvancedSettings> nextHashTask() {
+std::optional<std::tuple<QString, Clock::time_point, AdvancedSettings>> nextHashTask() {
   std::unique_lock lock(hashQueue.mutex);
   for (;;) {
+    if (shuttingDown.load()) return std::nullopt;
     const AdvancedSettings settings = readSettings();
-    if (!hashQueue.queue.empty() && hashQueue.runningTasks.size() < std::max<size_t>(settings.preload.hashWorkers, 1)) {
+    if (!hashQueue.queue.empty() && hashQueue.runningTasks.size() < std::clamp<size_t>(settings.preload.hashWorkers, 1, 32)) {
       const QString file = hashQueue.queue.popFront()->first;
       hashQueue.inProgress.insert(file);
       hashQueue.cv.notify_all();
@@ -671,7 +661,7 @@ std::tuple<QString, Clock::time_point, AdvancedSettings> nextHashTask() {
       hashQueue.runningTasks.emplace(file, started);
       hashQueue.inProgressStarted.insert(file, started);
       Q_UNUSED(hashTaskTimeout(settings));
-      return {file, started, settings};
+      return std::make_tuple(file, started, settings);
     }
     hashQueue.cv.wait(lock);
   }
@@ -696,12 +686,13 @@ std::pair<size_t, size_t> markHashDone(const QString &file, Clock::time_point st
     done = std::min(hashQueue.done, total);
   }
   hashQueue.cv.notify_all();
-  if (empty) tryEmitEnd();
+  if (empty && !shuttingDown.load()) tryEmitEnd();
   return {done, total};
 }
 
 void startThumbHashWorker() {
-  const size_t desired = std::max<quint32>(readSettings().preload.hashWorkers, 1);
+  if (shuttingDown.load()) return;
+  const size_t desired = std::clamp<size_t>(readSettings().preload.hashWorkers, 1, 32);
   for (;;) {
     {
       std::lock_guard lock(hashQueue.mutex);
@@ -709,12 +700,16 @@ void startThumbHashWorker() {
       ++hashQueue.startedWorkers;
     }
     std::thread([] {
+      WorkerLease lease;
       setLowPriorityCurrentThread();
       metadata::BackgroundMetadataWrites background;
       for (;;) {
-        auto [original, started, settings] = nextHashTask();
-        if (outsideRoot(original)) {
-          markHashDone(original, started);
+        auto next = nextHashTask();
+        if (!next) return;
+        auto [original, started, settings] = std::move(*next);
+        if (outsideRoot(original) || rootConverting() || !isFile(original)) {
+          const auto [done, total] = markHashDone(original, started);
+          emitHashEvent(done, total);
           continue;
         }
         const HashConfig config = settings.hashConfig();
@@ -729,14 +724,18 @@ void startThumbHashWorker() {
         }
         const auto [done, total] = markHashDone(original, started);
         emitHashEvent(done, total);
-        if (settings.preload.thumbHashQueueDelayMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(settings.preload.thumbHashQueueDelayMs));
+        if (!shuttingDown.load() && settings.preload.thumbHashQueueDelayMs > 0) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(settings.preload.thumbHashQueueDelayMs));
+        }
       }
     }).detach();
   }
 }
 }  // namespace
 
-bool artifactsMissing(const QString &dir) { return !exists(path::join(dir, thumb::kThumbDir)) || !exists(path::join(dir, metadata::kMetaDir)); }
+bool artifactsMissing(const QString &dir) {
+  return !exists(path::join(dir, thumb::kThumbDir)) || !exists(metadata::albumMetaPath(dir));
+}
 
 bool setActiveRoot(const QString &newRoot) {
   {
@@ -763,7 +762,7 @@ bool enqueueMetaTask(const QString &file, bool, TaskPriority priority) {
 }
 
 void enqueuePreload(const QString &dir) {
-  if (!qaPathAllowed(dir) || outsideRoot(dir)) return;
+  if (shuttingDown.load() || !qaPathAllowed(dir) || outsideRoot(dir)) return;
   const bool missing = artifactsMissing(dir);
   const QString version = readSettings().processingVersion();
   {
@@ -780,7 +779,7 @@ void enqueuePreload(const QString &dir) {
 }
 
 void enqueueChangedFiles(const QString &dir, const QStringList &paths) {
-  if (!qaPathAllowed(dir) || outsideRoot(dir)) return;
+  if (shuttingDown.load() || !qaPathAllowed(dir) || outsideRoot(dir) || rootConverting()) return;
   const QString thumbDir = path::join(dir, thumb::kThumbDir);
   for (const QString &file : paths) {
     enqueueThumbTask(file, thumbDir, false, TaskPriority::High);
@@ -793,69 +792,116 @@ void enableEvents() { eventsOn = true; }
 
 void startPreloaderWorker() {
   eventsOn = true;
+  if (shuttingDown.load() || rootConverting()) return;
   if (preloaderRunning.exchange(true)) return;
   {
     std::lock_guard lock(emitMutex);
     lastEmit.reset();
   }
-  doneThumbs = doneMeta = 0;
-  const Stage initial = currentStage();
-  currentStageValue = quint8(initial);
-  emitProgress(initial);
+  if (!thumbWork.hasWork() && !metaWork.hasWork()) doneThumbs = doneMeta = 0;
   std::thread([] {
+    WorkerLease lease;
     setLowPriorityCurrentThread();
     for (;;) {
-      planQueued();
-      std::optional<QString> next;
+      if (shuttingDown.load() || rootConverting()) {
+        preloaderRunning = false;
+        return;
+      }
+      // Phase 1: Drain ALL queued albums and collect the complete candidate list before releasing workers,
+      // so the UI immediately sees finite final counts (0 / N) instead of endlessly climbing totals.
+      std::vector<QString> batch;
       {
         std::lock_guard lock(queueMutex);
-        if (!preloadQueue.empty()) {
-          next = preloadQueue.front();
+        while (!preloadQueue.empty()) {
+          batch.push_back(std::move(preloadQueue.front()));
           preloadQueue.pop_front();
-        } else {
-          preloaderRunning = false;
         }
+        if (batch.empty()) preloaderRunning = false;
       }
-      if (!next) {
+      if (batch.empty()) {
         tryEmitEnd();
         return;
       }
-      const QString dir = *next;
-      const QString version = readSettings().processingVersion();
-      std::shared_ptr<std::atomic<bool>> cancel;
-      {
-        std::lock_guard rootLock(rootMutex);
-        bool done;
+
+      const AdvancedSettings settings = readSettings();
+      const QString version = settings.processingVersion();
+      std::vector<std::vector<std::pair<QString, ThumbTask>>> thumbBuckets;
+      std::vector<std::vector<std::pair<QString, Unit>>> metaBuckets;
+      QStringList discoveredHashes;
+      for (const QString &dir : batch) {
+        if (shuttingDown.load() || rootConverting()) break;
+        std::shared_ptr<std::atomic<bool>> cancel;
         {
-          std::lock_guard lock(preloadedMutex);
-          done = preloaded.contains(dir) && preloaded.value(dir) == version;
+          std::lock_guard rootLock(rootMutex);
+          bool done;
+          {
+            std::lock_guard lock(preloadedMutex);
+            done = preloaded.contains(dir) && preloaded.value(dir) == version;
+          }
+          if ((activeRoot && !path::startsWith(dir, *activeRoot)) || done) continue;
+          cancel = std::make_shared<std::atomic<bool>>(false);
+          std::lock_guard lock(cancelMutex);
+          currentCancel.emplace(dir, cancel);
         }
-        if ((activeRoot && !path::startsWith(dir, *activeRoot)) || done) {
-          std::lock_guard lock(planMutex);
-          plan.remove(dir);
-          continue;
+        DiscoveredWork albumWork;
+        QString error;
+        try {
+          discoverDir(dir, cancel, settings, albumWork);
+        } catch (const std::exception &e) {
+          error = QString::fromUtf8(e.what());
         }
-        cancel = std::make_shared<std::atomic<bool>>(false);
-        std::lock_guard lock(cancelMutex);
-        currentCancel.emplace(dir, cancel);
+        {
+          std::lock_guard lock(cancelMutex);
+          currentCancel.reset();
+        }
+        std::lock_guard lock(preloadedMutex);
+        if (*cancel || shuttingDown.load() || rootConverting()) continue;
+        if (error.isEmpty()) {
+          preloaded.insert(dir, version);
+          if (!albumWork.thumbs.empty()) thumbBuckets.push_back(std::move(albumWork.thumbs));
+          if (!albumWork.meta.empty()) metaBuckets.push_back(std::move(albumWork.meta));
+          discoveredHashes += albumWork.hashes;
+        } else {
+          qWarning("Failed to preload %s: %s", qUtf8Printable(dir), qUtf8Printable(error));
+        }
       }
-      queueAlbumForHashing(dir);
-      QString error;
-      try {
-        preloadDir(dir, cancel);
-      } catch (const std::exception &e) {
-        error = QString::fromUtf8(e.what());
+
+      if (shuttingDown.load() || rootConverting()) {
+        preloaderRunning = false;
+        return;
       }
-      planSettle(dir);
-      {
-        std::lock_guard lock(cancelMutex);
-        currentCancel.reset();
+
+      // Interleave candidates in 16-item chunks per album so DerivedWriter batches multiple rows into one
+      // album.sqlite transaction while still spreading large albums fairly across the library.
+      auto interleave = [](auto &buckets) {
+        using Item = typename std::decay_t<decltype(buckets)>::value_type::value_type;
+        constexpr size_t kChunk = 16;
+        size_t total = 0, maxLen = 0;
+        for (const auto &b : buckets) {
+          total += b.size();
+          maxLen = std::max(maxLen, b.size());
+        }
+        std::vector<Item> out;
+        out.reserve(total);
+        for (size_t base = 0; base < maxLen; base += kChunk)
+          for (auto &b : buckets)
+            for (size_t i = base; i < std::min(base + kChunk, b.size()); ++i) out.push_back(std::move(b[i]));
+        return out;
+      };
+
+      // Phase 2: Push all discovered candidates into the shared atomic work queues in one shot, emit exact
+      // finite progress totals, and launch/wake bounded worker pools.
+      const size_t addedThumbs = thumbWork.enqueueBatch(interleave(thumbBuckets), TaskPriority::Low);
+      const size_t addedMeta = metaWork.enqueueBatch(interleave(metaBuckets), TaskPriority::Low);
+      if (!discoveredHashes.isEmpty()) {
+        std::lock_guard lock(hashAlbumsMutex);
+        for (const QString &file : discoveredHashes) pendingHashCandidates.insert(file);
       }
-      // Checked under the lock that dropPreloadForPath takes after cancelling.
-      std::lock_guard lock(preloadedMutex);
-      if (*cancel) continue;
-      if (error.isEmpty()) preloaded.insert(dir, version);
-      else qWarning("Failed to preload %s: %s", qUtf8Printable(dir), qUtf8Printable(error));
+      if (addedThumbs > 0 || addedMeta > 0) {
+        emitProgress(std::nullopt, true);
+        if (addedThumbs > 0) startThumbWorker();
+        if (addedMeta > 0) startMetaWorker();
+      }
     }
   }).detach();
 }
@@ -874,10 +920,6 @@ void dropPreloadForPath(const QString &prefix) {
     std::lock_guard lock(preloadedMutex);
     for (auto it = preloaded.begin(); it != preloaded.end();) it = path::startsWith(it.key(), prefix) ? preloaded.erase(it) : std::next(it);
   }
-  {
-    std::lock_guard lock(planMutex);
-    for (auto it = plan.begin(); it != plan.end();) it = path::startsWith(it.key(), prefix) ? plan.erase(it) : std::next(it);
-  }
   if (thumbWork.trimPrefix(prefix)) emitProgress(std::nullopt);
   if (metaWork.trimPrefix(prefix)) emitProgress(std::nullopt);
   std::optional<std::pair<size_t, size_t>> hashTotals;
@@ -893,11 +935,13 @@ void dropPreloadForPath(const QString &prefix) {
   if (hashTotals) emitHashEvent(hashTotals->first, hashTotals->second);
   std::lock_guard lock(hashAlbumsMutex);
   for (auto it = thumbHashAlbums.begin(); it != thumbHashAlbums.end();) it = path::startsWith(*it, prefix) ? thumbHashAlbums.erase(it) : std::next(it);
+  for (auto it = pendingHashCandidates.begin(); it != pendingHashCandidates.end();) it = path::startsWith(*it, prefix) ? pendingHashCandidates.erase(it) : std::next(it);
 }
 
 bool isPreloading() { return preloaderRunning || thumbWork.outstanding() > 0 || metaWork.outstanding() > 0; }
 
 void applyWorkerLimits() {
+  if (shuttingDown.load()) return;
   // Wake parked workers on a limit increase even if no new path is enqueued.
   {
     std::lock_guard lock(thumbWork.mutex);
@@ -924,7 +968,7 @@ void applyWorkerLimits() {
 bool lockUntilPreloaded() {
   if (isPreloading()) {
     eventsOn = true;
-    while (isPreloading()) {
+    while (isPreloading() && !shuttingDown.load()) {
       emitProgress(std::nullopt);
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
@@ -943,6 +987,54 @@ void setAllowOpen(bool allow) {
       done = std::min(hashQueue.done, total);
     }
     if (total > 0) emitHashEvent(done, total);
+  }
+}
+
+void shutdown() {
+  shuttingDown = true;
+  {
+    std::lock_guard lock(cancelMutex);
+    if (currentCancel) *currentCancel->second = true;
+  }
+  {
+    std::lock_guard lock(queueMutex);
+    preloadQueue.clear();
+  }
+  {
+    std::lock_guard lock(hashAlbumsMutex);
+    thumbHashAlbums.clear();
+    pendingHashCandidates.clear();
+  }
+  thumbWork.clear();
+  metaWork.clear();
+  {
+    std::lock_guard lock(hashQueue.mutex);
+    hashQueue.queue.clear();
+    hashQueue.cv.notify_all();
+  }
+  bool drained = false;
+  {
+    std::unique_lock lock(lifecycleMutex);
+    drained = lifecycleCv.wait_for(lock, std::chrono::seconds(3), [] { return activeWorkers == 0; });
+  }
+  if (drained) {
+    {
+      std::lock_guard lock(thumbWork.mutex);
+      thumbWork.startedWorkers = 0;
+    }
+    {
+      std::lock_guard lock(metaWork.mutex);
+      metaWork.startedWorkers = 0;
+    }
+    {
+      std::lock_guard lock(hashQueue.mutex);
+      hashQueue.startedWorkers = 0;
+      hashQueue.done = 0;
+    }
+    doneThumbs = doneMeta = conversionsTotal = conversionsDone = 0;
+    preloaderRunning = false;
+    currentStageValue = quint8(Stage::Idle);
+    shuttingDown = false;
   }
 }
 

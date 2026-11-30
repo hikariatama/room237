@@ -161,11 +161,26 @@ static std::optional<QString> embeddedTimestampStampIfCurrent(const QString &pat
 
 // --- Leases ------------------------------------------------------------------------------------------------------
 
+static QString metadataLockPath(const QString &dir) { return path::join(metaDir(dir), QStringLiteral(".lock")); }
+
+static bool hasMetadataStorage(const QString &dir) {
+  if (exists(albumMetaPath(dir))) return true;
+  const QString mdir = metaDir(dir);
+  if (!isDir(mdir)) return false;
+  try {
+    for (const DirEntry &entry : readDir(mdir))
+      if (entry.isFile && (entry.name == QLatin1String("album.json") || entry.name.endsWith(QLatin1String(".meta")))) return true;
+  } catch (const Error &) {
+  }
+  return false;
+}
+
 std::unique_ptr<FileLock> lockAlbumMetadata(const QString &dir) {
   const QString real = canonical(dir);
   const QString identity = directoryId(real);
-  // Outside the data directory so clearing derived/user metadata cannot unlink a lock held by a writer.
-  auto lease = FileLock::acquire(path::join(real, QStringLiteral(".room237-metadata.lock")), kLeaseTimeout, std::chrono::milliseconds(5));
+  // Kept inside .room237-metadata/ so album folders stay free of loose lock files; maintenance clears siblings only.
+  createDerivedDir(metaDir(real));
+  auto lease = FileLock::acquire(metadataLockPath(real), kLeaseTimeout, std::chrono::milliseconds(5));
   if (directoryId(real) != identity) fail(QStringLiteral("Album changed while waiting for metadata lease"));
   return lease;
 }
@@ -200,7 +215,8 @@ std::unique_ptr<MetadataWriteGuard> tryLockMetadataForWrite(const QString &dir) 
   auto tree = album_tree::tryRead({real});
   if (!tree) return nullptr;
   const QString identity = directoryId(real);
-  auto lease = FileLock::tryAcquire(path::join(real, QStringLiteral(".room237-metadata.lock")));
+  createDerivedDir(metaDir(real));
+  auto lease = FileLock::tryAcquire(metadataLockPath(real));
   if (!lease) return nullptr;
   if (directoryId(real) != identity) fail(QStringLiteral("Album changed during metadata admission"));
   tree->ensureCurrent({real});
@@ -259,7 +275,7 @@ std::optional<FileMetaEntry> readFileEntry(const QString &path) {
   const QString dir = dirOf(path);
   const QString name = nameOf(path);
   if (exists(albumMetaPath(dir))) return album_db::readFile(albumMetaPath(dir), name);
-  if (exists(metaDir(dir))) {
+  if (hasMetadataStorage(dir)) {
     prepareDatabase(dir);
     return album_db::readFile(albumMetaPath(dir), name);
   }
@@ -267,7 +283,7 @@ std::optional<FileMetaEntry> readFileEntry(const QString &path) {
 }
 
 AlbumMeta readSelectedMetadata(const QString &dir, const QStringList &names, bool related) {
-  if (!exists(metaDir(dir))) return {};
+  if (!hasMetadataStorage(dir)) return {};
   auto guard = lockMetadataForWrite({dir});
   ensureDatabase(dir);
   return album_db::subset(albumMetaPath(dir), names, related);
@@ -275,7 +291,7 @@ AlbumMeta readSelectedMetadata(const QString &dir, const QStringList &names, boo
 
 AlbumMeta readSelectedWithGuard(const QString &dir, const QStringList &names, bool related, const MetadataWriteGuard &guard) {
   if (!guard.covers(canonical(dir))) fail(QStringLiteral("Album metadata lease is required"));
-  if (!exists(metaDir(dir))) return {};
+  if (!hasMetadataStorage(dir)) return {};
   ensureDatabase(dir);
   return album_db::subset(albumMetaPath(dir), names, related);
 }
@@ -484,7 +500,7 @@ private:
           for (Pending &p : writes) {
             const auto started = p.waitingSince.value_or(now);
             p.waitingSince = started;
-            if (now - started >= timeout_) reply(p.write, QStringLiteral("File lock timed out: %1").arg(path::join(dir, QStringLiteral(".room237-metadata.lock"))));
+            if (now - started >= timeout_) reply(p.write, QStringLiteral("File lock timed out: %1").arg(metadataLockPath(dir)));
             else pending.push_back(std::move(p));
           }
         }

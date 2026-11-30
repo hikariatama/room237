@@ -41,7 +41,10 @@ template <typename T> struct Com {
 
 struct HString {
   HSTRING h = nullptr;
-  explicit HString(const QString &text) { WindowsCreateString(reinterpret_cast<const wchar_t *>(text.utf16()), UINT32(text.size()), &h); }
+  explicit HString(const QString &text) {
+    const HRESULT hr = WindowsCreateString(reinterpret_cast<const wchar_t *>(text.utf16()), UINT32(text.size()), &h);
+    if (FAILED(hr)) fail(QStringLiteral("Windows Hello: string allocation failed (0x%1)").arg(quint32(hr), 8, 16, QLatin1Char('0')));
+  }
   ~HString() { WindowsDeleteString(h); }
   HString(const HString &) = delete;
   HString &operator=(const HString &) = delete;
@@ -120,7 +123,7 @@ void checkStatus(KeyCredentialStatus status) {
   }
 }
 
-QByteArray sign(IKeyCredential *credential, const QByteArray &challenge) {
+vault::Secret signSecret(IKeyCredential *credential, const QByteArray &challenge) {
   Com<ICryptographicBufferStatics> buffers;
   factory(L"Windows.Security.Cryptography.CryptographicBuffer", buffers.put());
   Com<IBuffer> data;
@@ -138,9 +141,14 @@ QByteArray sign(IKeyCredential *credential, const QByteArray &challenge) {
   BYTE *bytes = nullptr;
   check(buffers->CopyToByteArray(signature.p, &length, &bytes), "signature");
   QByteArray out(reinterpret_cast<const char *>(bytes), qsizetype(length));
-  CoTaskMemFree(bytes);
+  if (bytes) {
+    SecureZeroMemory(bytes, length);
+    CoTaskMemFree(bytes);
+  }
   if (out.isEmpty()) fail(QStringLiteral("Windows Hello returned no signature"));
-  return out;
+  vault::Secret derived = vault::derive(vault::Secret(out), QByteArrayLiteral("room237 windows hello v1"));
+  SecureZeroMemory(out.data(), size_t(out.size()));
+  return derived;
 }
 
 // Opens (or creates) the named credential.
@@ -158,8 +166,6 @@ void credential(const QString &name, bool create, IKeyCredential **out) {
   checkStatus(status);
   check(result->get_Credential(out), "key lookup");
 }
-
-vault::Secret secretFrom(const QByteArray &signature) { return vault::derive(vault::Secret(signature), QByteArrayLiteral("room237 windows hello v1")); }
 }  // namespace
 
 bool available(QString *detail) {
@@ -186,8 +192,13 @@ Enrollment enroll(const QString &) {
   Com<IKeyCredential> key;
   credential(name, true, key.put());
   Enrollment out;
-  out.secret = secretFrom(sign(key.p, challenge));
   out.params = {{QStringLiteral("name"), name}, {QStringLiteral("challenge"), QString::fromLatin1(challenge.toBase64())}};
+  try {
+    out.secret = signSecret(key.p, challenge);
+  } catch (...) {
+    forget(out.params);
+    throw;
+  }
   return out;
 }
 
@@ -198,7 +209,7 @@ vault::Secret secret(const QJsonObject &params, const QString &) {
   Apartment apartment;
   Com<IKeyCredential> key;
   credential(name, false, key.put());
-  return secretFrom(sign(key.p, challenge));
+  return signSecret(key.p, challenge);
 }
 
 void forget(const QJsonObject &params) {

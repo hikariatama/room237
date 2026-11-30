@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QFileSystemWatcher>
+#include <QSet>
 // A directory's modification time moves on every create, delete and rename inside it.
 static qint64 stampOf(const QString &path) {
   const QFileInfo info(path);
@@ -20,6 +21,10 @@ void RootWatcher::start(const QString &root) {
   stamps_.clear();
   startNative(root);
   stamps_.insert(root, stampOf(root));
+#ifndef Q_OS_MACOS
+  // Native inotify/ReadDirectoryChangesW handles local events; keep a slower fallback poll for network mounts.
+  pollTimer_.setInterval(native_ ? 5000 : 1000);
+#endif
   pollTimer_.start();
 }
 void RootWatcher::stop() {
@@ -38,10 +43,17 @@ void RootWatcher::setAlbums(const QStringList &paths, const QString &priority) {
   stamps_ = std::move(next);
 #ifndef Q_OS_MACOS
   if (native_) {
-    if (const QStringList old = native_->directories(); !old.isEmpty()) native_->removePaths(old);
-    QStringList wanted = paths;
-    wanted.push_back(root_);
-    native_->addPaths(wanted);
+    const QStringList currentList = native_->directories();
+    const QSet<QString> current(currentList.cbegin(), currentList.cend());
+    QSet<QString> wanted(paths.cbegin(), paths.cend());
+    if (!root_.isEmpty()) wanted.insert(root_);
+    QStringList toRemove, toAdd;
+    for (const QString &dir : current)
+      if (!wanted.contains(dir)) toRemove << dir;
+    for (const QString &dir : wanted)
+      if (!current.contains(dir)) toAdd << dir;
+    if (!toRemove.isEmpty()) native_->removePaths(toRemove);
+    if (!toAdd.isEmpty()) native_->addPaths(toAdd);
   }
 #endif
 }

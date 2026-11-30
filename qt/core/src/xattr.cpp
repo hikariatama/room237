@@ -97,7 +97,10 @@ QStringList list(const QString &path) {
 #else
   ssize_t size = file ? flistxattr(file->handle(), nullptr, 0) : llistxattr(p.constData(), nullptr, 0);
 #endif
-  if (size < 0) fail(errnoText(errno));
+  if (size < 0) {
+    if (errno == ENOTSUP || errno == EOPNOTSUPP) return {};
+    fail(errnoText(errno));
+  }
   if (size == 0) return {};
   QByteArray buffer(qsizetype(size), Qt::Uninitialized);
 #ifdef Q_OS_MACOS

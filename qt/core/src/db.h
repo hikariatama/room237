@@ -76,7 +76,7 @@ private:
   Connection() = default;
   sqlite3 *db_ = nullptr;
   std::shared_ptr<FileAccess::State> access_;
-  std::function<bool()> progress_;
+  std::unique_ptr<std::function<bool()>> progress_;
   std::shared_ptr<Directory> directory_;
   std::shared_ptr<QFile> file_;
   std::vector<std::unique_ptr<std::function<Value(const std::vector<Value> &)>>> functions_;

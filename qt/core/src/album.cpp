@@ -490,15 +490,15 @@ QJsonArray getAlbumsDetached(const QString &root) {
     album.size = summaries[i].first;
     album.relativePath = entry.relativePath;
     album.parent = entry.parent;
-    try {
-      album.directoryId = directoryId(entry.path);
-    } catch (const Error &) {
-    }
+    // Fail the listing if a folder vanished mid-walk so the client retries instead of dropping its directoryId.
+    album.directoryId = directoryId(entry.path);
     albums.append(album.toJson());
-    preload::enqueuePreload(entry.path);
   }
   QStringList ids;
-  for (const AlbumDirEntry &entry : entries) ids << entry.relativePath;
+  for (const AlbumDirEntry &entry : entries) {
+    ids << entry.relativePath;
+    preload::enqueuePreload(entry.path);
+  }
   catalog::retainAlbums(root, ids);
   preload::startPreloaderWorker();
   return albums;

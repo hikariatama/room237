@@ -579,8 +579,7 @@ std::optional<QByteArray> Directory::readOptionalRegular(const QString &name) co
 #endif
 }
 
-std::unique_ptr<FileLock> FileLock::acquireIn(const Directory &directory, const QString &name,
-                                          std::chrono::milliseconds timeout, std::chrono::milliseconds poll) {
+std::unique_ptr<FileLock> FileLock::openIn(const Directory &directory, const QString &name) {
   leaf(name);
   directory.ensureCurrent();
   std::unique_ptr<FileLock> lock(new FileLock);
@@ -603,10 +602,21 @@ std::unique_ptr<FileLock> FileLock::acquireIn(const Directory &directory, const 
   struct stat info{};
   if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) fail(QStringLiteral("Directory lease is not a regular file"));
 #endif
+  return lock;
+}
+
+std::unique_ptr<FileLock> FileLock::tryAcquireIn(const Directory &directory, const QString &name) {
+  auto lock = openIn(directory, name);
+  return lock->tryLock(false) ? std::move(lock) : nullptr;
+}
+
+std::unique_ptr<FileLock> FileLock::acquireIn(const Directory &directory, const QString &name,
+                                          std::chrono::milliseconds timeout, std::chrono::milliseconds poll) {
+  auto lock = openIn(directory, name);
   const auto started = std::chrono::steady_clock::now();
   while (!lock->tryLock(false)) {
     if (std::chrono::steady_clock::now() - started >= timeout) fail(QStringLiteral("File lease timed out"));
-    std::this_thread::sleep_for(poll);
+    std::this_thread::sleep_for(std::max(poll, std::chrono::milliseconds(1)));
   }
   return lock;
 }

@@ -21,9 +21,11 @@ inline constexpr char kMagic[8] = {'R', '2', '3', '7', 'E', 'N', 'C', '1'};
 class Secret {
 public:
   Secret() = default;
-  explicit Secret(QByteArray bytes) : bytes_(std::move(bytes)) {}
-  Secret(const Secret &) = default;
-  Secret &operator=(const Secret &) = default;
+  explicit Secret(QByteArray bytes);
+  Secret(const Secret &other);
+  Secret &operator=(const Secret &other);
+  Secret(Secret &&other) noexcept = default;
+  Secret &operator=(Secret &&other) noexcept = default;
   ~Secret();
   void wipe();
   const QByteArray &bytes() const { return bytes_; }
@@ -33,6 +35,7 @@ private:
 };
 
 QByteArray randomBytes(int size);
+bool constantTimeEqual(const QByteArray &a, const QByteArray &b);
 Secret argon2id(const QByteArray &password, const QByteArray &salt, quint32 memoryKiB, quint32 passes);
 Secret derive(const Secret &key, const QByteArray &context, int size = 32);  // Keyed BLAKE2b.
 QByteArray seal(const Secret &key, const QByteArray &plain, const QByteArray &ad = {});  // nonce | mac | cipher
@@ -96,13 +99,19 @@ struct FileMeta {
 };
 bool isEncryptedFile(const QString &path);
 QString newPhysicalName();  // "<26 base32>.r237"
+quint64 sealedSize(quint64 plainSize);  // Size of the file encryptFile() writes for `plainSize` bytes.
 // Encrypts `plain` into a new file `target` (which must not exist). Returns the stored metadata.
 FileMeta encryptFile(const Keys &keys, const QString &plain, const QString &target, const FileMeta &meta);
 void encryptBytes(const Keys &keys, const QByteArray &plain, const QString &target, const FileMeta &meta, bool replace = false);
 FileMeta readMeta(const Keys &keys, const QString &path);
 void writeMeta(const Keys &keys, const QString &path, const FileMeta &meta);  // Keeps the file's mtime.
+struct DecryptedFile {
+  FileMeta meta;
+  FileInfo info;
+};
 QByteArray decryptAll(const Keys &keys, const QString &path, qint64 limit = -1);
 void decryptToFile(const Keys &keys, const QString &path, const QString &target);  // target must not exist
+DecryptedFile decryptToFileVerified(const Keys &keys, const QString &path, const QString &target);  // target must not exist
 void setModificationTime(const QString &path, qint64 mtimeNs);  // Through the FileAccess view covering `path`, if any.
 
 // Random-access plaintext of an encrypted file; for decoders and the video player.

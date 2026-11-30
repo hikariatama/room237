@@ -29,6 +29,21 @@ release_lock = threading.Lock()
 def release_ready(r):
   with release_lock:
     release_ready_locked(r)
+def apply_mutations(msg, r, number):
+    if not isinstance(msg.get("result"), list):
+        return False
+    changed = False
+    drop = set(r.get("drop", {}).get(str(number), []))
+    if drop:
+        msg["result"] = [a for a in msg["result"] if a.get("relative_path") not in drop]
+        changed = True
+    strip_id = set(r.get("strip_id", {}).get(str(number), []))
+    if strip_id:
+        for a in msg["result"]:
+            if a.get("relative_path") in strip_id:
+                a["directory_id"] = None
+        changed = True
+    return changed
 def release_ready_locked(r):
     # Release held answers in the configured order once all of them are in.
     order = r.get("order", [])
@@ -36,9 +51,7 @@ def release_ready_locked(r):
     if order and all(i in held for i in order):
         for i in order:
             msg = held.pop(i)
-            drop = set(r.get("drop", {}).get(str(i), []))
-            if drop and isinstance(msg.get("result"), list):
-                msg["result"] = [a for a in msg["result"] if a.get("relative_path") not in drop]
+            apply_mutations(msg, r, i)
             out((json.dumps(msg) + "\n").encode())
         with open(control + ".released", "a") as f: f.write(json.dumps(order) + "\n")
 def downstream():
@@ -49,9 +62,7 @@ def downstream():
         with lock: number = listing_ids.index(msg["id"]) + 1 if msg.get("id") in listing_ids else None
         if number is not None and number in r.get("hold", []):
             held[number] = msg; release_ready(r); continue
-        if number is not None and str(number) in r.get("drop", {}):
-            drop = set(r["drop"][str(number)])
-            if isinstance(msg.get("result"), list): msg["result"] = [a for a in msg["result"] if a.get("relative_path") not in drop]
+        if number is not None and apply_mutations(msg, r, number):
             line = (json.dumps(msg) + "\n").encode()
         out(line)
 def poll():

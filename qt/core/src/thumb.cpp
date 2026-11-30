@@ -72,13 +72,6 @@ QStringList tuning(bool isVideo, const AdvancedSettings &settings) {
 
 bool generateImageThumbnail(const QString &input, const QString &output, const QString &blurOutputPath, const AdvancedSettings &settings) {
   DecodePermit permit;
-  if (native_image::thumbnailsEnabled()) {
-    if (auto preview = native_image::thumbnail(input, settings.thumbnails.maxDim, float(settings.thumbnails.imageWebpQuality), int(settings.thumbnails.imageWebpCompressionLevel))) {
-      writeAll(output, preview->main);
-      writeAll(blurOutputPath, preview->blur);
-      return true;
-    }
-  }
   QStringList args = tuning(false, settings);
   args << QStringLiteral("-i") << decoderPath(input) << QStringLiteral("-y") << QStringLiteral("-frames:v") << QStringLiteral("1") << scaleFilter(settings.thumbnails.maxDim) << QStringLiteral("-c:v") << QStringLiteral("libwebp") << QStringLiteral("-q:v")
        << QString::number(settings.thumbnails.imageWebpQuality) << QStringLiteral("-compression_level") << QString::number(settings.thumbnails.imageWebpCompressionLevel)
@@ -116,6 +109,12 @@ QString readBlurPreview(const QString &path) {
 
 // Upgrade existing libraries from their small cached preview, without reading or decoding the original again.
 QString backfillBlurPreview(const QString &thumb, const AdvancedSettings &settings) {
+  if (const auto bytes = native_image::blurFromImage(readAll(thumb, 64 << 20))) {
+    QByteArray rgba;
+    int width = 0, height = 0;
+    if (bytes->size() <= 4096 && native_image::decodeWebp(*bytes, rgba, width, height) && width == 16 && height == 16)
+      return QString::fromLatin1(bytes->toBase64());
+  }
   const QString dir = path::parent(thumb);
   if (dir.isEmpty()) fail(QStringLiteral("Missing preview directory"));
   TempFile temporary(dir, kTempPrefix, QStringLiteral(".webp"));
@@ -143,7 +142,7 @@ std::optional<QString> contentRevision(const QString &path) {
 
 namespace {
 // Keep sequential source reads bounded even when many workers are configured.
-Budget &sourceReaders = *new Budget(2);  // Never destroyed; workers may wait.
+Budget &sourceReaders = *new Budget(4);  // Never destroyed; workers may wait.
 }  // namespace
 QString sourceHash(const QString &path) {
   // An encrypted file names its plaintext digest; reading the ciphertext again would only repeat that work.
@@ -225,6 +224,22 @@ void removeLegacyPreviewLocks(const QString &thumbDir) {
     }
   std::lock_guard lock(mutex);
   cleaned.insert(thumbDir);
+}
+
+void removeAbandonedTemporaries(const Directory &album) {
+  const auto directory = album.optionalChild(kThumbDir);
+  if (!directory) return;
+  // Every generator holds the lease shared while its temporary exists, so with it held exclusively none is alive.
+  const auto lease = FileLock::tryAcquireIn(*directory, path::fileName(maintenanceLockPath(kThumbDir)));
+  if (!lease) return;
+  for (const DirEntry &entry : directory->entries()) {
+    if (!entry.isDir || (!entry.name.startsWith(kTempPrefix) && !entry.name.startsWith(QLatin1String(".room237-vault-tmp-encrypt-")))) continue;
+    try {
+      directory->removeEntry(entry.name);
+    } catch (const Error &error) {
+      qWarning("Cannot remove abandoned preview staging %s: %s", qUtf8Printable(entry.name), error.what());
+    }
+  }
 }
 
 bool cachedPreviewsCurrent(const QString &path, const QString &thumbDir, const FileMetaEntry &entry, const QString &version) { return entry.blurPreview && cachedThumbCurrent(path, thumbDir, entry, version); }
@@ -326,9 +341,25 @@ QString ensureThumbWithSettings(const QString &path, const QString &thumbDir, co
     metadata::writeThumbState(path, version, *source, hash, hashRevision, blur);
     return thumb;
   }
+  const QString ext = constants::lowerExtension(path);
+  if (constants::isImageExtension(ext) && native_image::thumbnailsEnabled()) {
+    std::optional<native_image::Thumbnail> preview;
+    {
+      DecodePermit permit;
+      preview = native_image::thumbnail(path, settings.thumbnails.maxDim, float(settings.thumbnails.imageWebpQuality), int(settings.thumbnails.imageWebpCompressionLevel));
+    }
+    if (preview) {
+      if (contentRevision(path) != hashRevision) fail(QStringLiteral("Media changed during thumbnail generation"));
+      const QString blur = blurFromBytes(preview->blur);
+      TempFile temporary(thumbDir, kTempPrefix, QStringLiteral(".webp"));
+      temporary.write(preview->main);
+      temporary.persist(thumb);
+      metadata::writeThumbState(path, version, *source, hash, hashRevision, blur);
+      return thumb;
+    }
+  }
   TempFile temporary(thumbDir, kTempPrefix, QStringLiteral(".webp"));
   TempFile blurTemp(thumbDir, kTempPrefix, QStringLiteral(".webp"));
-  const QString ext = constants::lowerExtension(path);
   bool generated = false;
   if (constants::isImageExtension(ext)) generated = generateImageThumbnail(path, temporary.path(), blurTemp.path(), settings);
   else if (constants::isVideoExtension(ext)) generated = generateVideoThumbnail(path, temporary.path(), blurTemp.path(), settings);

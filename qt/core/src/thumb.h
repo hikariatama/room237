@@ -2,6 +2,10 @@
 #include "entry.h"
 #include "settings.h"
 
+namespace core {
+class Directory;
+}
+
 namespace core::thumb {
 
 inline const QString kThumbDir = QStringLiteral(".room237-thumb");
@@ -13,6 +17,8 @@ QString thumbPath(const QString &original, const QString &thumbDir);
 QStringList deletedThumbnailPaths(const QString &name, const QString &thumbDir);
 std::optional<QString> detachedThumbnailName(const QString &original);
 void removeLegacyPreviewLocks(const QString &thumbDir);
+// Staging folders of previews whose writer died (a crash or a killed process), under the exclusive directory lease.
+void removeAbandonedTemporaries(const Directory &album);
 bool isLegacyPreviewLock(const QString &name);
 bool cachedPreviewsCurrent(const QString &path, const QString &thumbDir, const FileMetaEntry &entry, const QString &version);
 bool cachedThumbCurrent(const QString &path, const QString &thumbDir, const FileMetaEntry &entry, const QString &version);

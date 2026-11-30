@@ -70,13 +70,36 @@ Database databaseFor(const QString &root, const QString &dir) {
   return {uri, true};
 }
 
+// Per-album in-process scan serialization; avoids spraying .room237-inventory.lock files into every album folder.
+std::mutex inventoryLocksMutex;
+std::map<QString, std::weak_ptr<std::mutex>> inventoryLocks;
+std::pair<std::shared_ptr<std::mutex>, std::unique_lock<std::mutex>> lockAlbumInventory(const QString &album) {
+  const QString key = tryCanonical(album).value_or(album);
+  std::shared_ptr<std::mutex> lock;
+  {
+    std::lock_guard guard(inventoryLocksMutex);
+    auto it = inventoryLocks.find(key);
+    if (it != inventoryLocks.end()) lock = it->second.lock();
+    if (!lock) {
+      lock = std::make_shared<std::mutex>();
+      inventoryLocks[key] = lock;
+    }
+    if (inventoryLocks.size() > 512) {
+      for (auto clean = inventoryLocks.begin(); clean != inventoryLocks.end();)
+        clean = clean->second.expired() ? inventoryLocks.erase(clean) : std::next(clean);
+    }
+  }
+  std::unique_lock<std::mutex> held(*lock);
+  return {std::move(lock), std::move(held)};
+}
+
 db::Connection open(const QString &root) {
   if (!qaPathAllowed(root)) fail(QStringLiteral("QA fence refused catalog root"));
   // An empty or relative root would put the index into the process's working directory.
   if (!path::isAbsolute(root) || !isDir(root)) fail(QStringLiteral("Library root is not a directory: %1").arg(root));
   const QString dir = path::join(root, kDirectory);
-  if (!exists(dir) && !nestedInVault(root)) createDir(dir);
   const Database database = databaseFor(root, dir);
+  if (!database.memory && !exists(dir)) createDir(dir);
   db::Connection conn(database.path, db::Open::Create, database.memory ? db::TemporaryStorage::Memory : db::TemporaryStorage::Default);
   conn.busyTimeout(30000);
   conn.executeBatch(QStringLiteral(
@@ -325,6 +348,7 @@ QString albumId(const QString &root, const QString &album) {
 }
 
 std::optional<QString> libraryRoot(const QString &album) {
+  if (const auto vault = vault::vaultRoot(album)) return vault;
   for (const QString &ancestor : path::ancestors(album))
     if (isDir(path::join(ancestor, kDirectory))) return ancestor;
   return std::nullopt;
@@ -338,6 +362,7 @@ void publish(const QString &album, const QString &name, const FileMetaEntry &ent
     put(conn, albumId(*root, album), name, path::join(album, name), entry, std::nullopt);
   } catch (const Error &error) {
     qWarning("Catalog update failed for %s: %s", qUtf8Printable(album), qUtf8Printable(error.message()));
+    if (vault::vaultRoot(album)) return;  // Encrypted roots keep their catalog in memory only.
     try {
       const QString id = albumId(*root, album);
       Directory library(canonical(*root));
@@ -430,14 +455,14 @@ void applyDiff(const QString &root, const QString &album, const QString &id, con
   // Like a full scan: an album listed with files has its metadata database.
   if (!diff.updated.isEmpty()) metadata::prepareDatabase(album);
   {
-    std::unique_ptr<FileLock> inventory;
-    if (!inventoryHeld) inventory = FileLock::acquire(path::join(album, QStringLiteral(".room237-inventory.lock")), std::chrono::seconds(1800), std::chrono::milliseconds(20));
+    std::optional<std::pair<std::shared_ptr<std::mutex>, std::unique_lock<std::mutex>>> inventory;
+    if (!inventoryHeld) inventory.emplace(lockAlbumInventory(album));
     const QString database = path::join(album, QStringLiteral(".room237-metadata/album.sqlite"));
     std::optional<album_db::FileReader> reader;
     if (!diff.updated.isEmpty() && isFile(database)) reader.emplace(database);
     auto guard = metadata::lockMetadataForWrite({album});
     db::Connection conn = open(root);
-    db::Transaction tx(conn);
+    db::Transaction tx(conn, db::Behavior::Immediate);
     for (const QString &name : diff.gone) conn.execute(QStringLiteral("DELETE FROM media WHERE album=?1 AND name=?2"), {id, name});
     for (const QString &name : diff.updated) put(conn, id, name, path::join(album, name), reader ? reader->get(name).value_or(FileMetaEntry()) : FileMetaEntry(), std::nullopt);
     conn.execute(QStringLiteral("INSERT INTO scanned(album,generation,signature) VALUES(?1,0,?2) ON CONFLICT(album) DO UPDATE SET signature=excluded.signature"), {id, signature});
@@ -498,7 +523,11 @@ int scanAlbum(const QString &root, const QString &album) { return scanAlbumIfNee
 int scanAlbumIfNeeded(const QString &root, const QString &album, bool force, const Directory *pending) {
   if (nestedInVault(root)) return 0;
   auto tree = album_tree::read({album});
-  auto inventory = FileLock::acquire(path::join(album, QStringLiteral(".room237-inventory.lock")), std::chrono::seconds(1800), std::chrono::milliseconds(20));
+  auto inventory = lockAlbumInventory(album);
+  try {
+    removeFileIfExists(path::join(album, QStringLiteral(".room237-inventory.lock")));
+  } catch (const Error &) {
+  }
   media_delete::recoverAlbum(album);
   const QString id = albumId(root, album);
   auto signature = [&] { return scanSignature(album); };
@@ -534,8 +563,9 @@ int scanAlbumIfNeeded(const QString &root, const QString &album, bool force, con
   int count = 0;
   QStringList batch;
   auto flush = [&] {
+    if (batch.isEmpty()) return;
     auto guard = metadata::lockMetadataForWrite({album});
-    db::Transaction tx(conn);
+    db::Transaction tx(conn, db::Behavior::Immediate);
     for (const QString &name : batch) put(conn, id, name, path::join(album, name), reader.get(name).value_or(FileMetaEntry()), generation);
     tx.commit();
     batch.clear();
@@ -551,7 +581,7 @@ int scanAlbumIfNeeded(const QString &root, const QString &album, bool force, con
   flush();
   {
     auto guard = metadata::lockMetadataForWrite({album});
-    db::Transaction tx(conn);
+    db::Transaction tx(conn, db::Behavior::Immediate);
     conn.execute(QStringLiteral("DELETE FROM media WHERE album=?1 AND seen<>?2"), {id, generation});
     conn.execute(QStringLiteral("INSERT INTO scanned(album,generation,signature) VALUES(?1,?2,?3) ON CONFLICT(album) DO UPDATE SET generation=excluded.generation,signature=excluded.signature"), {id, generation, signature()});
     tx.commit();
@@ -864,6 +894,10 @@ QJsonArray nativeGeometry(const PageQuery &query) {
 
 void releaseMemory(const QString &root) {
   std::lock_guard lock(memoryMutex);
+  if (root.isEmpty()) {
+    memoryKeepers.clear();
+    return;
+  }
   for (auto it = memoryKeepers.begin(); it != memoryKeepers.end();) {
     if (it->first == root || path::startsWith(it->first, root)) it = memoryKeepers.erase(it);
     else ++it;

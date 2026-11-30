@@ -162,9 +162,21 @@ Header readHeader(const Keys &keys, QFile &file) {
   return header;
 }
 
+#ifndef Q_OS_WIN
+timespec nsToTimespec(qint64 ns) {
+  qint64 sec = ns / 1000000000LL;
+  qint64 rem = ns % 1000000000LL;
+  if (rem < 0) {
+    --sec;
+    rem += 1000000000LL;
+  }
+  return {time_t(sec), long(rem)};
+}
+#endif
+
 void setOpenedMtime(QFile &file, qint64 mtimeNs) {
 #ifndef Q_OS_WIN
-  timespec times[2]{{0, UTIME_OMIT}, {time_t(mtimeNs / 1000000000LL), long(mtimeNs % 1000000000LL)}};
+  timespec times[2]{{0, UTIME_OMIT}, nsToTimespec(mtimeNs)};
   if (futimens(file.handle(), times) != 0) fail(QStringLiteral("Cannot restore admitted file modification time"));
 #else
   if (!file.setFileTime(QDateTime::fromMSecsSinceEpoch(mtimeNs / 1000000), QFileDevice::FileModificationTime)) fail(file.errorString());
@@ -181,15 +193,11 @@ void setMtime(const QString &p, qint64 mtimeNs) {
     return;
   }
 #ifndef Q_OS_WIN
-  struct timespec times[2];
-  times[0].tv_sec = 0;
-  times[0].tv_nsec = UTIME_OMIT;
-  times[1].tv_sec = time_t(mtimeNs / 1000000000LL);
-  times[1].tv_nsec = long(mtimeNs % 1000000000LL);
-  utimensat(AT_FDCWD, QFile::encodeName(p).constData(), times, 0);
+  struct timespec times[2]{{0, UTIME_OMIT}, nsToTimespec(mtimeNs)};
+  if (utimensat(AT_FDCWD, QFile::encodeName(p).constData(), times, 0) != 0) fail(QStringLiteral("Cannot restore file modification time"));
 #else
   QFile file(p);
-  if (openFile(file, p, QIODevice::ReadWrite)) file.setFileTime(QDateTime::fromMSecsSinceEpoch(mtimeNs / 1000000), QFileDevice::FileModificationTime);
+  if (!openFile(file, p, QIODevice::ReadWrite) || !file.setFileTime(QDateTime::fromMSecsSinceEpoch(mtimeNs / 1000000), QFileDevice::FileModificationTime)) fail(file.errorString());
 #endif
 }
 
@@ -222,22 +230,37 @@ void writeStream(const Keys &keys, QIODevice &input, quint64 size, const QString
     if (out.write(cipher) != cipher.size() || out.write(reinterpret_cast<const char *>(mac), 16) != 16) fail(out.errorString());
     if (last) break;
   }
-  if (written != size) fail(QStringLiteral("File changed while it was encrypted"));
+  // Catch both shrinkage and growth (including growth past a chunk-aligned size).
+  QByteArray trailing = input.read(1);
+  if (!trailing.isEmpty()) crypto_wipe(trailing.data(), size_t(trailing.size()));
+  if (written != size || !trailing.isEmpty()) fail(QStringLiteral("File changed while it was encrypted"));
   meta.size = size;
   if (hashInput) meta.sha256 = hasher.result();
   out.seek(kMetaOffset);
   const Secret metaKey = derive(key, QByteArrayLiteral("meta"));
   if (out.write(sealMetaSlot(metaKey, salt, 1, meta)) != kMetaSlot) fail(out.errorString());
   out.close();
+  // The copy carries the original's time before it appears: recovery pairs an original with its ciphertext by it, and
+  // a crash between publication and a later touch-up would leave a pair it does not recognize and encrypts again.
+  if (meta.mtimeNs) setMtime(temporary.path(), meta.mtimeNs);
   temporary.sync();
   if (replace) temporary.persist(target);
   else temporary.persistNoClobber(target);
-  if (meta.mtimeNs) setMtime(target, meta.mtimeNs);
 }
 }  // namespace
 
 void setModificationTime(const QString &p, qint64 mtimeNs) { setMtime(p, mtimeNs); }
 
+Secret::Secret(QByteArray bytes) : bytes_(std::move(bytes)) {
+  if (!bytes_.isEmpty() && !bytes_.isDetached()) bytes_ = QByteArray(bytes_.constData(), bytes_.size());
+}
+Secret::Secret(const Secret &other) : bytes_(other.bytes_.isEmpty() ? QByteArray() : QByteArray(other.bytes_.constData(), other.bytes_.size())) {}
+Secret &Secret::operator=(const Secret &other) {
+  if (this == &other) return *this;
+  wipe();
+  if (!other.bytes_.isEmpty()) bytes_ = QByteArray(other.bytes_.constData(), other.bytes_.size());
+  return *this;
+}
 Secret::~Secret() { wipe(); }
 void Secret::wipe() {
   if (!bytes_.isEmpty() && !bytes_.isDetached()) {
@@ -246,6 +269,15 @@ void Secret::wipe() {
   }
   if (!bytes_.isEmpty()) crypto_wipe(bytes_.data(), size_t(bytes_.size()));
   bytes_.clear();
+}
+
+bool constantTimeEqual(const QByteArray &a, const QByteArray &b) {
+  if (a.size() != b.size()) return false;
+  if (a.isEmpty()) return true;
+  if (a.size() == 32) return crypto_verify32(u8(a), u8(b)) == 0;
+  uint8_t diff = 0;
+  for (qsizetype i = 0; i < a.size(); ++i) diff |= uint8_t(a[i]) ^ uint8_t(b[i]);
+  return diff == 0;
 }
 
 QByteArray randomBytes(int size) {
@@ -447,6 +479,11 @@ bool isEncryptedFile(const QString &p) {
   return file.read(8) == QByteArray(kMagic, 8);
 }
 
+quint64 sealedSize(quint64 plainSize) {
+  const quint64 chunks = (plainSize + kChunkSize - 1) / kChunkSize;
+  return quint64(kDataOffset) + plainSize + chunks * 16;
+}
+
 QString newPhysicalName() { return base32(randomBytes(16), false) + QLatin1Char('.') + kExtension; }
 
 FileMeta encryptFile(const Keys &keys, const QString &plain, const QString &target, const FileMeta &meta) {
@@ -498,28 +535,41 @@ QByteArray decryptAll(const Keys &keys, const QString &p, qint64 limit) {
   return plain;
 }
 
-void decryptToFile(const Keys &keys, const QString &p, const QString &target) {
+DecryptedFile decryptToFileVerified(const Keys &keys, const QString &p, const QString &target) {
   auto access = mutationAccess(keys, target);
   DecryptingDevice device(std::make_shared<Keys>(keys), p);
   if (!device.open(QIODevice::ReadOnly)) fail(device.errorString());
-  // The public temporary name depends only on the already-public ciphertext id, never on the original filename.
+  // Decrypt into an isolated private staging folder, verify full AEAD + SHA-256 integrity, fsync, then publish.
+  // The public staging name depends only on the already-public ciphertext id, never on the original filename.
   TempFile temporary(path::parent(target), QStringLiteral(".room237-vault-tmp-decrypt-") + sha256Hex(path::fileName(p).toUtf8()) + QLatin1Char('-'));
   QFile out(temporary.path());
   if (!openFile(out, temporary.path(), QIODevice::WriteOnly | QIODevice::Truncate)) fail(out.errorString());
   QCryptographicHash hasher(QCryptographicHash::Sha256);
+  quint64 written = 0;
   for (;;) {
     QByteArray chunk = device.read(kChunkSize);
     if (chunk.isEmpty()) break;
     hasher.addData(chunk);
-    if (out.write(chunk) != chunk.size()) fail(out.errorString());
+    const bool ok = out.write(chunk) == chunk.size();
+    written += quint64(chunk.size());
     crypto_wipe(chunk.data(), size_t(chunk.size()));
+    if (!ok) fail(out.errorString());
   }
-  if (device.pos() != device.size()) fail(QStringLiteral("Encrypted file is damaged: %1").arg(p));
+  if (device.pos() != device.size() || written != device.meta().size) fail(QStringLiteral("Encrypted file is damaged: %1").arg(p));
   out.close();
-  if (!device.meta().sha256.isEmpty() && hasher.result() != device.meta().sha256) fail(QStringLiteral("Decrypted content does not match its digest: %1").arg(p));
+  if (!device.meta().sha256.isEmpty() && !constantTimeEqual(hasher.result(), device.meta().sha256))
+    fail(QStringLiteral("Decrypted content does not match its digest: %1").arg(p));
+  // As for encryption: the restored copy appears with the original's time, so recovery recognizes it after a crash.
+  if (device.meta().mtimeNs) setMtime(temporary.path(), device.meta().mtimeNs);
   temporary.sync();
+  // Read-back size check of the flushed staging file before atomic publication.
+  if (quint64(temporary.size()) != device.meta().size) fail(QStringLiteral("Decrypted staging file size mismatch: %1").arg(p));
   temporary.persistNoClobber(target);
-  setMtime(target, device.meta().mtimeNs);
+  return {device.meta(), lstat(target)};
+}
+
+void decryptToFile(const Keys &keys, const QString &p, const QString &target) {
+  (void)decryptToFileVerified(keys, p, target);
 }
 
 DecryptingDevice::DecryptingDevice(std::shared_ptr<const Keys> keys, const QString &p) : keys_(std::move(keys)), path_(p) {}

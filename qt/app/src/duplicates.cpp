@@ -499,9 +499,15 @@ static void makeCorners(QPixmap out[4], int radius, qreal ratio, const QColor &o
     p.drawEllipse(QRectF(w / 2, w / 2, side * 2 - w, side * 2 - w));
   }
   out[0] = QPixmap::fromImage(base);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
   out[1] = QPixmap::fromImage(base.flipped(Qt::Horizontal));
   out[2] = QPixmap::fromImage(base.flipped(Qt::Vertical));
   out[3] = QPixmap::fromImage(base.flipped(Qt::Horizontal | Qt::Vertical));
+#else
+  out[1] = QPixmap::fromImage(base.mirrored(true, false));
+  out[2] = QPixmap::fromImage(base.mirrored(false, true));
+  out[3] = QPixmap::fromImage(base.mirrored(true, true));
+#endif
   for (int i = 0; i < 4; i++) out[i].setDevicePixelRatio(ratio);
 }
 static void paintFrame(QPainter &painter, const QRect &rect, const QPixmap corners[4], int radius, const QColor &line, int width) {

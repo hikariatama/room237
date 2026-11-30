@@ -12,5 +12,7 @@ namespace core {
 void initialize(const QString &profile, const QString &legacyProfile);
 // Runs one command on the calling thread. Throws core::Error with the message the interface shows.
 QJsonValue dispatch(const QString &method, const QJsonObject &params);
+// Gracefully stops background preload and vault conversion passes, releases in-memory caches, and wipes all keys.
+void shutdown();
 
 }  // namespace core

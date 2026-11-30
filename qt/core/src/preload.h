@@ -20,5 +20,7 @@ void setAllowOpen(bool allow);
 bool artifactsMissing(const QString &dir);
 void applyWorkerLimits();
 void enableEvents();
+// Stops discovery and background worker loops cleanly and waits for active workers to exit.
+void shutdown();
 
 }  // namespace core::preload

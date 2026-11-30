@@ -16,6 +16,7 @@
 #include <QSet>
 #include <QThreadPool>
 #include <QtConcurrent>
+#include <algorithm>
 #include <atomic>
 #include <list>
 #include <mutex>
@@ -29,7 +30,15 @@ constexpr size_t kHashBlockFiles = 1024;
 constexpr size_t kHashCacheBytes = 1024 * 1024;
 constexpr size_t kCandidateHashPage = 64;
 std::atomic<quint64> request {0};
+std::atomic<quint64> indexGeneration {0};
 std::mutex scanMutex;
+
+struct CachedIndex {
+  QString dir, uri;
+  std::shared_ptr<db::Connection> keeper;
+};
+std::mutex indexMutex;
+std::vector<CachedIndex> cachedIndexes;
 
 void check(quint64 id) {
   if (request.load(std::memory_order_relaxed) != id) fail(QStringLiteral("Duplicate scan superseded"));
@@ -39,6 +48,39 @@ db::Connection open(const QString &p) {
   conn.busyTimeout(30000);
   conn.executeBatch(QStringLiteral("PRAGMA cache_size=-2048; PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-2048; PRAGMA mmap_size=0;"));
   return conn;
+}
+db::Connection openMemory(const QString &uri) {
+  db::Connection conn(uri, db::Open::Create, db::TemporaryStorage::Memory);
+  conn.busyTimeout(30000);
+  conn.executeBatch(QStringLiteral("PRAGMA cache_size=-2048; PRAGMA temp.cache_size=-2048;"));
+  return conn;
+}
+QString indexKey(const QString &dir) { return tryCanonical(dir).value_or(dir); }
+std::optional<CachedIndex> getCachedIndex(const QString &dir) {
+  const QString key = indexKey(dir);
+  std::lock_guard lock(indexMutex);
+  for (const CachedIndex &entry : cachedIndexes)
+    if (entry.dir == key) return entry;
+  return std::nullopt;
+}
+void putCachedIndex(const QString &dir, const QString &uri, std::shared_ptr<db::Connection> keeper) {
+  const QString key = indexKey(dir);
+  std::lock_guard lock(indexMutex);
+  cachedIndexes.erase(std::remove_if(cachedIndexes.begin(), cachedIndexes.end(), [&](const CachedIndex &e) { return e.dir == key; }), cachedIndexes.end());
+  // Keep at most 2 active album duplicate indexes in memory so RAM stays bounded.
+  while (cachedIndexes.size() >= 2) cachedIndexes.erase(cachedIndexes.begin());
+  cachedIndexes.push_back({key, uri, std::move(keeper)});
+}
+void removeLegacyDuplicateFiles(const QString &dir) {
+  try {
+    removeFileIfExists(path::join(dir, QStringLiteral(".room237-duplicates.lock")));
+    const QString service = path::join(dir, metadata::kMetaDir);
+    if (isDir(service)) {
+      removeFileIfExists(path::join(service, QStringLiteral("duplicates.sqlite")));
+      removeFileIfExists(path::join(service, QStringLiteral("duplicates.sqlite-journal")));
+    }
+  } catch (const Error &) {
+  }
 }
 QByteArray bytesOf(const quint64 *bits, size_t words) {
   QByteArray out(qsizetype(words * 8), Qt::Uninitialized);
@@ -613,16 +655,16 @@ bool pruneDeletions(const QString &dir, db::Connection &conn, const AdvancedSett
 
 // --- Build -------------------------------------------------------------------------------------------------------
 
-QString build(const QString &dir, const AdvancedSettings &settings, quint64 id) {
+CachedIndex build(const QString &dir, const AdvancedSettings &settings, quint64 id) {
   metadata::prepareDatabase(dir);
+  removeLegacyDuplicateFiles(dir);
   const QString service = path::join(dir, metadata::kMetaDir);
-  const QString target = path::join(service, QStringLiteral("duplicates.sqlite"));
   const std::vector<Item> items = inventory(dir, id);
   const QString signature = fingerprint(items, dir, settings);
-  if (isFile(target)) {
+  if (auto cached = getCachedIndex(dir)) {
     std::optional<db::Connection> existing;
     try {
-      existing.emplace(open(target));
+      existing.emplace(openMemory(cached->uri));
     } catch (const Error &) {
     }
     if (existing) {
@@ -634,14 +676,16 @@ QString build(const QString &dir, const AdvancedSettings &settings, quint64 id) 
       }
       if (current == signature) {
         rememberConfiguration(*existing, settings);
-        return target;
+        return *cached;
       }
-      if (pruneDeletions(dir, *existing, settings, signature, items, id)) return target;
+      if (pruneDeletions(dir, *existing, settings, signature, items, id)) return *cached;
     }
   }
-  TempFile temporary(service, QStringLiteral(".room237-duplicates-"));
+  const QString key = indexKey(dir);
+  const QString uri = QStringLiteral("file:room237-dups-%1-%2?mode=memory&cache=shared").arg(sha256Hex(key.toUtf8()).left(16)).arg(indexGeneration.fetch_add(1) + 1);
+  auto keeper = std::make_shared<db::Connection>(openMemory(uri));
   {
-    db::Connection conn = open(temporary.path());
+    db::Connection conn = openMemory(uri);
     conn.executeBatch(QStringLiteral(
         "CREATE TABLE nodes(name TEXT PRIMARY KEY,hash BLOB,root TEXT NOT NULL,revision TEXT NOT NULL DEFAULT '',visited INTEGER NOT NULL DEFAULT 0);"
         "CREATE INDEX roots ON nodes(root,name); CREATE INDEX hashes ON nodes(hash,visited);"
@@ -836,9 +880,8 @@ QString build(const QString &dir, const AdvancedSettings &settings, quint64 id) 
     rememberConfiguration(conn, settings);
     conn.close();
   }
-  temporary.sync();
-  temporary.persist(target);
-  return target;
+  putCachedIndex(dir, uri, keeper);
+  return {key, uri, keeper};
 }
 
 QString defaultPackedMeta() {
@@ -862,8 +905,8 @@ DetachedMediaEntry duplicateEntry(const QString &dir, const QString &name, const
 
 QJsonObject page(const QString &dir, quint64 pageIndex, const AdvancedSettings &settings, quint64 id) {
   auto tree = album_tree::read({dir});
-  auto lease = FileLock::acquire(path::join(dir, QStringLiteral(".room237-duplicates.lock")), std::chrono::seconds(30), std::chrono::milliseconds(10));
-  db::Connection conn = open(build(dir, settings, id));
+  const CachedIndex built = build(dir, settings, id);
+  db::Connection conn = openMemory(built.uri);
   db::Statement count = conn.prepare(QStringLiteral("SELECT count(*) FROM nodes WHERE root<>name"));
   count.step();
   const qint64 total = count.integer(0);
@@ -896,12 +939,14 @@ QJsonObject page(const QString &dir, quint64 pageIndex, const AdvancedSettings &
   return {{QStringLiteral("groups"), groupsJson}, {QStringLiteral("items"), items}, {QStringLiteral("total"), total}, {QStringLiteral("page"), qint64(pageNumber)}, {QStringLiteral("pageSize"), kPage}};
 }
 
-db::Connection checkedIndex(const QString &dir, const QString &signature) {
-  db::Connection conn = open(path::join(dir, QStringLiteral(".room237-metadata/duplicates.sqlite")));
+std::pair<db::Connection, std::shared_ptr<db::Connection>> checkedIndex(const QString &dir, const QString &signature) {
+  const auto cached = getCachedIndex(dir);
+  if (!cached) fail(QStringLiteral("Duplicate index changed; refresh results"));
+  db::Connection conn = openMemory(cached->uri);
   db::Statement stmt = conn.prepare(QStringLiteral("SELECT signature FROM state"));
   if (!stmt.step()) fail(QStringLiteral("Query returned no rows"));
   if (stmt.text(0) != signature) fail(QStringLiteral("Duplicate index changed; refresh results"));
-  return conn;
+  return {std::move(conn), cached->keeper};
 }
 
 QJsonArray groupMembers(db::Connection &conn, const QString &dir, const QString &root, quint64 offset, qint64 limit) {
@@ -950,18 +995,18 @@ QJsonObject findDuplicateGroups(const QString &dir, quint64 offset, const std::o
   const quint64 id = signature ? request.load() : request.fetch_add(1) + 1;
   std::lock_guard scan(scanMutex);
   auto tree = album_tree::read({dir});
-  auto lease = FileLock::acquire(path::join(dir, QStringLiteral(".room237-duplicates.lock")), std::chrono::seconds(1800), std::chrono::milliseconds(20));
   if (signature) {
-    db::Connection conn = checkedIndex(dir, *signature);
+    auto [conn, keeper] = checkedIndex(dir, *signature);
     return readGroups(conn, dir, offset);
   }
-  db::Connection conn = open(build(dir, readSettings(), id));
+  const CachedIndex built = build(dir, readSettings(), id);
+  db::Connection conn = openMemory(built.uri);
   return readGroups(conn, dir, offset);
 }
 
 QJsonArray duplicateGroupMembers(const QString &dir, const QString &root, const QString &signature, quint64 offset) {
   auto tree = album_tree::read({dir});
-  db::Connection conn = checkedIndex(dir, signature);
+  auto [conn, keeper] = checkedIndex(dir, signature);
   return groupMembers(conn, dir, root, offset, 256);
 }
 
@@ -969,9 +1014,8 @@ QJsonObject markDuplicateGroupDifferent(const QString &dir, const QString &root,
   std::lock_guard scan(scanMutex);
   const quint64 id = request.load();
   auto tree = album_tree::read({dir});
-  auto lease = FileLock::acquire(path::join(dir, QStringLiteral(".room237-duplicates.lock")), std::chrono::seconds(1800), std::chrono::milliseconds(20));
   auto guard = metadata::lockMetadataForWrite({dir});
-  db::Connection conn = checkedIndex(dir, signature);
+  auto [conn, keeper] = checkedIndex(dir, signature);
   conn.execute(QStringLiteral("ATTACH DATABASE ?1 AS album"), {path::join(dir, QStringLiteral(".room237-metadata/album.sqlite"))});
   const AdvancedSettings settings = readSettings();
   const QByteArray before = sourceFingerprint(inventory(dir, id), settings);
@@ -982,8 +1026,7 @@ QJsonObject markDuplicateGroupDifferent(const QString &dir, const QString &root,
     ordinalRow.bind(1, root);
     if (!ordinalRow.step()) fail(QStringLiteral("Query returned no rows"));
     const qint64 ordinal = ordinalRow.integer(0);
-    // Persist the user's decision and remove only its connected component. Cross-database rollback journals make both
-    // changes commit together.
+    // Persist the user's decision and remove only its connected component.
     conn.execute(QStringLiteral("INSERT OR IGNORE INTO album.ignored_pairs SELECT a.name,b.name FROM nodes a JOIN nodes b ON b.root=a.root AND a.name<b.name WHERE a.root=?1"), {root});
     conn.execute(QStringLiteral("INSERT OR IGNORE INTO ignored SELECT a,b FROM album.ignored_pairs"));
     conn.execute(QStringLiteral("UPDATE nodes SET root=name WHERE root=?1"), {root});
@@ -1001,8 +1044,7 @@ QJsonObject markDuplicateGroupDifferent(const QString &dir, const QString &root,
 quint64 deleteDuplicateGroups(const QString &dir, const QString &signature) {
   std::lock_guard scan(scanMutex);
   auto tree = album_tree::read({dir});
-  auto lease = FileLock::acquire(path::join(dir, QStringLiteral(".room237-duplicates.lock")), std::chrono::seconds(1800), std::chrono::milliseconds(20));
-  db::Connection conn = checkedIndex(dir, signature);
+  auto [conn, keeper] = checkedIndex(dir, signature);
   QString lastRoot, lastName;
   quint64 deleted = 0;
   for (;;) {
@@ -1026,6 +1068,18 @@ quint64 deleteDuplicateGroups(const QString &dir, const QString &signature) {
     if (result.error) fail(QStringLiteral("Deleted %1 files; %2").arg(deleted).arg(*result.error));
   }
   return deleted;
+}
+
+void releaseMemory(const QString &prefix) {
+  std::lock_guard lock(indexMutex);
+  if (prefix.isEmpty()) {
+    cachedIndexes.clear();
+    return;
+  }
+  const QString real = tryCanonical(prefix).value_or(prefix);
+  cachedIndexes.erase(std::remove_if(cachedIndexes.begin(), cachedIndexes.end(), [&](const CachedIndex &e) {
+    return e.dir == prefix || e.dir == real || path::startsWith(e.dir, prefix) || path::startsWith(e.dir, real);
+  }), cachedIndexes.end());
 }
 
 }  // namespace core::duplicates

@@ -180,10 +180,13 @@ public:
   static std::unique_ptr<FileLock> acquire(const QString &path, std::chrono::milliseconds timeout, std::chrono::milliseconds poll);
   static std::unique_ptr<FileLock> acquireShared(const QString &path, std::chrono::milliseconds timeout, std::chrono::milliseconds poll);
   static std::unique_ptr<FileLock> acquireIn(const Directory &directory, const QString &name, std::chrono::milliseconds timeout, std::chrono::milliseconds poll);
+  static std::unique_ptr<FileLock> tryAcquireIn(const Directory &directory, const QString &name);
   bool ownsPath(const QString &path) const;
 private:
   FileLock() = default;
   static std::unique_ptr<FileLock> open(const QString &path);
+  static std::unique_ptr<FileLock> openIn(const Directory &directory, const QString &name);
+  static std::unique_ptr<FileLock> waitFor(const QString &path, std::chrono::milliseconds timeout, std::chrono::milliseconds poll, bool shared);
   bool tryLock(bool shared);
   intptr_t handle_ = -1;
   std::shared_ptr<void> directory_;

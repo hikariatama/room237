@@ -81,6 +81,7 @@ public:
   // Encryption or its removal: one step of files.
   void setVault(const QString &title, int done, int total);
   void finishVault();
+  bool isActive() const { return preloading_ || vault_; }
   void setWorkers(int thumbnails, int metadata, int encryption);
   void retranslate();
 #ifdef ROOM237_QA
@@ -128,6 +129,8 @@ public:
   explicit LoggerPanel(QWidget *parent);
 protected:
   void paintEvent(QPaintEvent *) override;
+  void showEvent(QShowEvent *) override;
+  void hideEvent(QHideEvent *) override;
 private:
   QTimer refresh_;
 };

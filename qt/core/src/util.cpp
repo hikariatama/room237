@@ -9,6 +9,7 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QScopeGuard>
+#include <monocypher.h>
 #include <thread>
 #ifndef Q_OS_WIN
 #include <fcntl.h>
@@ -150,8 +151,10 @@ ProcessResult collectProcess(const QString &program, const QStringList &argument
       fail(QStringLiteral("process timed out"));
     }
     if (input && !closed && process.bytesToWrite() < (1 << 20)) {
-      const QByteArray chunk = input->read(256 * 1024);
-      if (!chunk.isEmpty() && process.write(chunk) != chunk.size()) {
+      QByteArray chunk = input->read(256 * 1024);
+      const bool writeFailed = !chunk.isEmpty() && process.write(chunk) != chunk.size();
+      if (!chunk.isEmpty()) crypto_wipe(chunk.data(), size_t(chunk.size()));
+      if (writeFailed) {
         process.kill(); process.waitForFinished(5000); fail(QStringLiteral("Cannot write process input"));
       }
       if (chunk.isEmpty() || input->atEnd()) { process.closeWriteChannel(); closed = true; }

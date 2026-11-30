@@ -842,19 +842,27 @@ bool FileLock::tryLock(bool shared) {
 }
 std::unique_ptr<FileLock> FileLock::tryAcquire(const QString &p) {
   auto lock = open(p);
-  return lock->tryLock(false) ? std::move(lock) : nullptr;
+  if (!lock->tryLock(false)) return nullptr;
+  return lock->ownsPath(p) ? std::move(lock) : nullptr;
 }
 std::unique_ptr<FileLock> FileLock::tryAcquireShared(const QString &p) {
   auto lock = open(p);
-  return lock->tryLock(true) ? std::move(lock) : nullptr;
+  if (!lock->tryLock(true)) return nullptr;
+  return lock->ownsPath(p) ? std::move(lock) : nullptr;
 }
-static std::unique_ptr<FileLock> waitFor(const QString &p, std::chrono::milliseconds timeout, std::chrono::milliseconds poll, bool shared) {
+std::unique_ptr<FileLock> FileLock::waitFor(const QString &p, std::chrono::milliseconds timeout, std::chrono::milliseconds poll, bool shared) {
   const auto started = std::chrono::steady_clock::now();
+  const auto step = std::max(poll, std::chrono::milliseconds(1));
+  auto lock = FileLock::open(p);
   for (;;) {
-    auto lock = shared ? FileLock::tryAcquireShared(p) : FileLock::tryAcquire(p);
-    if (lock) return lock;
+    if (lock->tryLock(shared)) {
+      if (lock->ownsPath(p)) return lock;
+      // The lock file was replaced or unlinked while waiting; reopen the current path.
+      lock = FileLock::open(p);
+      continue;
+    }
     if (std::chrono::steady_clock::now() - started >= timeout) fail(QStringLiteral("File lock timed out: %1").arg(p));
-    std::this_thread::sleep_for(std::max(poll, std::chrono::milliseconds(1)));
+    std::this_thread::sleep_for(step);
   }
 }
 std::unique_ptr<FileLock> FileLock::acquire(const QString &p, std::chrono::milliseconds timeout, std::chrono::milliseconds poll) { return waitFor(p, timeout, poll, false); }

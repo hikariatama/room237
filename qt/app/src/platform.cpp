@@ -18,6 +18,8 @@
 #elif !defined(Q_OS_MACOS)
 #include <QDBusConnection>
 #include <QDBusMessage>
+#include <QDBusPendingCall>
+#include <QDBusPendingCallWatcher>
 #endif
 namespace Platform {
 #ifndef Q_OS_MACOS
@@ -37,10 +39,15 @@ void revealInFileManager(const QString &path) {
 #ifdef Q_OS_WIN
   QProcess::startDetached(QStringLiteral("explorer.exe"), {QStringLiteral("/select,"), QDir::toNativeSeparators(path)});
 #else
-  // Standard file manager interface; a plain folder open when no service answers.
+  // Standard file manager interface; non-blocking D-Bus call with a plain folder open fallback.
   QDBusMessage call = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.FileManager1"), QStringLiteral("/org/freedesktop/FileManager1"), QStringLiteral("org.freedesktop.FileManager1"), QStringLiteral("ShowItems"));
   call.setArguments({QStringList{QUrl::fromLocalFile(path).toString()}, QString()});
-  if (QDBusConnection::sessionBus().call(call, QDBus::Block, 1500).type() == QDBusMessage::ErrorMessage) QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).isDir() ? path : QFileInfo(path).absolutePath()));
+  QDBusPendingCall pending = QDBusConnection::sessionBus().asyncCall(call, 1500);
+  auto *watcher = new QDBusPendingCallWatcher(pending, qApp);
+  QObject::connect(watcher, &QDBusPendingCallWatcher::finished, watcher, [path](QDBusPendingCallWatcher *w) {
+    if (w->isError()) QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).isDir() ? path : QFileInfo(path).absolutePath()));
+    w->deleteLater();
+  });
 #endif
 }
 bool reduceMotion() {
@@ -49,6 +56,7 @@ bool reduceMotion() {
   return SystemParametersInfoW(0x1042 /* SPI_GETCLIENTAREAANIMATION */, 0, &enabled, 0) && !enabled;
 #else
   static const bool reduced = [] {
+    if (QStandardPaths::findExecutable(QStringLiteral("gsettings")).isEmpty()) return false;
     QProcess process;
     process.start(QStringLiteral("gsettings"), {QStringLiteral("get"), QStringLiteral("org.gnome.desktop.interface"), QStringLiteral("enable-animations")});
     return process.waitForFinished(300) && process.readAllStandardOutput().trimmed() == "false";

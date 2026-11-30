@@ -14,12 +14,13 @@ std::optional<Bits> computeHashForFile(const QString &path, const HashConfig &co
 std::optional<Bits> computeHashFromEntry(const QString &path, const HashConfig &config, const AdvancedSettings &settings, const std::optional<FileMetaEntry> &entry);
 void markNonDuplicates(const QString &dir, const QStringList &files);
 
-// Disk-backed similarity index (disk_duplicates.cpp).
+// Similarity index (disk_duplicates.cpp; in-memory shared-cache SQLite, zero per-album DB clutter).
 QJsonArray findDuplicates(const QString &dir);  // Groups of the first page, for the legacy command.
 QJsonObject findDuplicatePage(const QString &dir, quint64 pageIndex);
 QJsonObject findDuplicateGroups(const QString &dir, quint64 offset, const std::optional<QString> &signature);
 QJsonArray duplicateGroupMembers(const QString &dir, const QString &root, const QString &signature, quint64 offset);
 QJsonObject markDuplicateGroupDifferent(const QString &dir, const QString &root, const QString &signature, std::optional<quint64> offset);
 quint64 deleteDuplicateGroups(const QString &dir, const QString &signature);
+void releaseMemory(const QString &prefix = {});
 
 }  // namespace core::duplicates

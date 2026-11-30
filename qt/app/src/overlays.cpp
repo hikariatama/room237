@@ -169,7 +169,7 @@ void PrivacyShield::paintEvent(QPaintEvent *) {
   }
 }
 // Previews and metadata steps left when the screen is due: fewer finish within about a second.
-static constexpr int kScreenMinimumWork = 200;
+static constexpr int kScreenMinimumWork = 100;
 static constexpr qint64 kScreenMinimumMs = 600;
 PreloadOverlay::PreloadOverlay(QWidget *parent) : QWidget(parent) {
   setAcceptDrops(false);
@@ -186,20 +186,24 @@ PreloadOverlay::PreloadOverlay(QWidget *parent) : QWidget(parent) {
     effect->setOpacity(0);
     child->setGraphicsEffect(effect);
   }
-  // The room shows through blurred, and keeps changing underneath while the work goes on.
-  frostTimer_.setInterval(1000);
+  // Re-capture the blurred backdrop only after a window resize instead of rendering the whole window every second.
+  frostTimer_.setSingleShot(true);
+  frostTimer_.setInterval(150);
   connect(&frostTimer_, &QTimer::timeout, this, [this] {
+    if (!isVisible()) return;
     refreshFrost();
     update();
   });
   showDelay_.setSingleShot(true);
   showDelay_.setInterval(500);
   connect(&showDelay_, &QTimer::timeout, this, [this] {
-    // Work that ends within a second or so finishes behind the gallery: the screen would only flash.
-    if (remaining() < kScreenMinimumWork) {
-      if (preloading_ || vault_) showDelay_.start(250);
+    // Indexing with only a small backlog finishes quietly behind the gallery; vault encryption/decryption that lasts
+    // past the 500ms grace period always shows the blocking progress screen regardless of file count (e.g. large videos).
+    if (!vault_ && remaining() < kScreenMinimumWork) {
+      if (preloading_) showDelay_.start(250);
       return;
     }
+    if (!preloading_ && !vault_) return;
     setGeometry(parentWidget()->rect());
     refreshFrost();
     show();
@@ -210,7 +214,7 @@ PreloadOverlay::PreloadOverlay(QWidget *parent) : QWidget(parent) {
     fade_.start();
   });
   idle_.setSingleShot(true);
-  idle_.setInterval(5000);
+  idle_.setInterval(30000);
   connect(&idle_, &QTimer::timeout, this, &PreloadOverlay::finish);
   fade_.setDuration(Theme::motion(150));
   connect(&fade_, &QVariantAnimation::valueChanged, this, [this](const QVariant &v) {
@@ -285,6 +289,7 @@ void PreloadOverlay::setVault(const QString &title, int done, int total) {
   vaultTitle_ = title;
   vaultDone_ = done;
   vaultTotal_ = total;
+  idle_.stop();
   appear();
 }
 void PreloadOverlay::finishVault() {
@@ -334,11 +339,14 @@ void PreloadOverlay::place() {
   metaWorkers_->setVisible(!vault_);
   vaultWorkers_->setVisible(vault_);
 }
-void PreloadOverlay::resizeEvent(QResizeEvent *) { place(); }
+void PreloadOverlay::resizeEvent(QResizeEvent *) {
+  place();
+  if (isVisible()) frostTimer_.start();
+}
 void PreloadOverlay::showEvent(QShowEvent *) {
   shownAt_.start();
   place();
-  frostTimer_.start();
+  if (frost_.isNull()) refreshFrost();
   emit blockingChanged(true);
 }
 void PreloadOverlay::hideEvent(QHideEvent *) {
@@ -349,7 +357,7 @@ void PreloadOverlay::hideEvent(QHideEvent *) {
 void PreloadOverlay::paintStep(QPainter &p, int y, const QString &name, int done, int total, bool last) {
   const int left = width() / 2 - 250;
   const bool complete = total == 0 || done >= total;
-  const bool active = !complete && done > 0;
+  const bool active = !complete;
   const QRectF circle(left, y, 24, 24);
   p.setRenderHint(QPainter::Antialiasing);
   p.setPen(QPen(complete || active ? Theme::primary : Theme::border, 1));
@@ -422,8 +430,9 @@ LoggerPanel::LoggerPanel(QWidget *parent) : QWidget(parent) {
   hide();
   refresh_.setInterval(500);
   connect(&refresh_, &QTimer::timeout, this, [this] { if (isVisible()) update(); });
-  refresh_.start();
 }
+void LoggerPanel::showEvent(QShowEvent *) { refresh_.start(); }
+void LoggerPanel::hideEvent(QHideEvent *) { refresh_.stop(); }
 void LoggerPanel::paintEvent(QPaintEvent *) {
   QPainter p(this);
   p.setRenderHint(QPainter::Antialiasing);

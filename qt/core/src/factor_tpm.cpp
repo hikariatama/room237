@@ -7,7 +7,9 @@
 #include "factors.h"
 
 #include <QCryptographicHash>
+#include <QScopeGuard>
 #include <dlfcn.h>
+#include <monocypher.h>
 #include <mutex>
 #include <tss2/tss2_esys.h>
 #include <tss2/tss2_mu.h>
@@ -75,10 +77,12 @@ TPM2_RC base(TSS2_RC rc) {
 }
 
 [[noreturn]] void raise(TSS2_RC rc, const char *what) {
-  const TPM2_RC code = base(rc);
-  if (code == (TPM2_RC_AUTH_FAIL & 0xBF) || code == (TPM2_RC_BAD_AUTH & 0xBF)) fail(QStringLiteral("Wrong PIN of the TPM"));
-  if (code == TPM2_RC_LOCKOUT) fail(QStringLiteral("The TPM is locked after too many wrong PINs; it unlocks after a while"));
-  if (code == (TPM2_RC_INTEGRITY & 0xBF)) fail(QStringLiteral("The TPM key of this root belongs to another TPM or was reset. Use the recovery key."));
+  if ((rc & TSS2_RC_LAYER_MASK) == 0) {
+    const TPM2_RC code = base(rc);
+    if (code == (TPM2_RC_AUTH_FAIL & 0xBF) || code == (TPM2_RC_BAD_AUTH & 0xBF)) fail(QStringLiteral("Wrong PIN of the TPM"));
+    if (code == TPM2_RC_LOCKOUT) fail(QStringLiteral("The TPM is locked after too many wrong PINs; it unlocks after a while"));
+    if (code == (TPM2_RC_INTEGRITY & 0xBF)) fail(QStringLiteral("The TPM key of this root belongs to another TPM or was reset. Use the recovery key."));
+  }
   fail(QStringLiteral("TPM: %1 failed (0x%2)").arg(QLatin1String(what)).arg(quint32(rc), 0, 16));
 }
 void check(TSS2_RC rc, const char *what) {
@@ -159,7 +163,17 @@ struct Context {
 };
 
 TPM2B_AUTH authFrom(const QString &pin) {
-  const QByteArray digest = QCryptographicHash::hash(QByteArrayLiteral("room237 tpm v1|") + pin.toUtf8(), QCryptographicHash::Sha256);
+  QByteArray pinUtf8 = pin.toUtf8();
+  QByteArray preimage = QByteArrayLiteral("room237 tpm v1|") + pinUtf8;
+  QByteArray digest = QCryptographicHash::hash(preimage, QCryptographicHash::Sha256);
+  auto wipeBuf = [](QByteArray &buf) {
+    if (!buf.isEmpty()) crypto_wipe(buf.data(), size_t(buf.size()));
+  };
+  auto guard = qScopeGuard([&] {
+    wipeBuf(pinUtf8);
+    wipeBuf(preimage);
+    wipeBuf(digest);
+  });
   TPM2B_AUTH auth = {};
   auth.size = UINT16(digest.size());
   memcpy(auth.buffer, digest.constData(), size_t(digest.size()));
@@ -196,44 +210,47 @@ bool available(QString *detail) {
 
 Enrollment enroll(const QString &pin) {
   if (pin.isEmpty()) fail(QStringLiteral("Choose a PIN for the TPM"));
-  Context context;
-  context.open();
-  const QByteArray data = vault::randomBytes(32);
-  TPM2B_SENSITIVE_CREATE sensitive = {};
-  sensitive.sensitive.userAuth = authFrom(pin);
-  sensitive.sensitive.data.size = UINT16(data.size());
-  memcpy(sensitive.sensitive.data.buffer, data.constData(), size_t(data.size()));
-  TPM2B_PUBLIC templ = {};
-  templ.publicArea.type = TPM2_ALG_KEYEDHASH;
-  templ.publicArea.nameAlg = TPM2_ALG_SHA256;
-  templ.publicArea.objectAttributes = TPMA_OBJECT_FIXEDTPM | TPMA_OBJECT_FIXEDPARENT | TPMA_OBJECT_USERWITHAUTH;
-  templ.publicArea.parameters.keyedHashDetail.scheme.scheme = TPM2_ALG_NULL;
-  TPM2B_DATA outside = {};
-  TPML_PCR_SELECTION pcrs = {};
-  TPM2B_PRIVATE *outPrivate = nullptr;
-  TPM2B_PUBLIC *outPublic = nullptr;
-  TPM2B_CREATION_DATA *creationData = nullptr;
-  TPM2B_DIGEST *creationHash = nullptr;
-  TPMT_TK_CREATION *ticket = nullptr;
-  const TSS2_RC rc = context.f.create(context.esys, context.primary, context.session, ESYS_TR_NONE, ESYS_TR_NONE, &sensitive, &templ, &outside, &pcrs, &outPrivate, &outPublic,
-                                      &creationData, &creationHash, &ticket);
-  explicit_bzero(&sensitive, sizeof sensitive);
+  vault::Secret raw(vault::randomBytes(32));
   QByteArray publicBlob, privateBlob;
-  if (rc == TSS2_RC_SUCCESS) {
+  {
+    // Flush primary & session before the verification unseal opens a new session (avoids TPM 2.0 slot exhaustion).
+    Context context;
+    context.open();
+    TPM2B_SENSITIVE_CREATE sensitive = {};
+    sensitive.sensitive.userAuth = authFrom(pin);
+    sensitive.sensitive.data.size = UINT16(raw.bytes().size());
+    memcpy(sensitive.sensitive.data.buffer, raw.bytes().constData(), size_t(raw.bytes().size()));
+    TPM2B_PUBLIC templ = {};
+    templ.publicArea.type = TPM2_ALG_KEYEDHASH;
+    templ.publicArea.nameAlg = TPM2_ALG_SHA256;
+    templ.publicArea.objectAttributes = TPMA_OBJECT_FIXEDTPM | TPMA_OBJECT_FIXEDPARENT | TPMA_OBJECT_USERWITHAUTH;
+    templ.publicArea.parameters.keyedHashDetail.scheme.scheme = TPM2_ALG_NULL;
+    TPM2B_DATA outside = {};
+    TPML_PCR_SELECTION pcrs = {};
+    TPM2B_PRIVATE *outPrivate = nullptr;
+    TPM2B_PUBLIC *outPublic = nullptr;
+    TPM2B_CREATION_DATA *creationData = nullptr;
+    TPM2B_DIGEST *creationHash = nullptr;
+    TPMT_TK_CREATION *ticket = nullptr;
+    auto freeOutputs = qScopeGuard([&] {
+      context.f.free(outPrivate);
+      context.f.free(outPublic);
+      context.f.free(creationData);
+      context.f.free(creationHash);
+      context.f.free(ticket);
+    });
+    const TSS2_RC rc = context.f.create(context.esys, context.primary, context.session, ESYS_TR_NONE, ESYS_TR_NONE, &sensitive, &templ, &outside, &pcrs, &outPrivate, &outPublic,
+                                        &creationData, &creationHash, &ticket);
+    explicit_bzero(&sensitive, sizeof sensitive);
+    check(rc, "sealing");
     publicBlob = marshal(*outPublic, context.f.marshalPublic);
     privateBlob = marshal(*outPrivate, context.f.marshalPrivate);
   }
-  context.f.free(outPrivate);
-  context.f.free(outPublic);
-  context.f.free(creationData);
-  context.f.free(creationHash);
-  context.f.free(ticket);
-  check(rc, "sealing");
   Enrollment out;
-  out.secret = secretFrom(data);
+  out.secret = vault::derive(raw, QByteArrayLiteral("room237 tpm v1"));
   out.params = {{QStringLiteral("public"), QString::fromLatin1(publicBlob.toBase64())}, {QStringLiteral("private"), QString::fromLatin1(privateBlob.toBase64())}};
   // The sealed object must open with the PIN before the vault relies on it.
-  if (secret(out.params, pin).bytes() != out.secret.bytes()) fail(QStringLiteral("The TPM returned another secret than it sealed"));
+  if (!vault::constantTimeEqual(secret(out.params, pin).bytes(), out.secret.bytes())) fail(QStringLiteral("The TPM returned another secret than it sealed"));
   return out;
 }
 
@@ -245,16 +262,21 @@ vault::Secret secret(const QJsonObject &params, const QString &pin) {
   context.open();
   ESYS_TR object = ESYS_TR_NONE;
   check(context.f.load(context.esys, context.primary, context.session, ESYS_TR_NONE, ESYS_TR_NONE, &privateArea, &publicArea, &object), "loading");
+  auto flushObject = qScopeGuard([&] {
+    if (object != ESYS_TR_NONE) context.f.flush(context.esys, object);
+  });
   TPM2B_AUTH auth = authFrom(pin);
   TSS2_RC rc = context.f.setAuth(context.esys, object, &auth);
   explicit_bzero(&auth, sizeof auth);
   TPM2B_SENSITIVE_DATA *data = nullptr;
   if (rc == TSS2_RC_SUCCESS) rc = context.f.unseal(context.esys, object, context.session, ESYS_TR_NONE, ESYS_TR_NONE, &data);
-  context.f.flush(context.esys, object);
   QByteArray sealed;
   if (rc == TSS2_RC_SUCCESS && data) sealed = QByteArray(reinterpret_cast<const char *>(data->buffer), data->size);
   if (data) explicit_bzero(data, sizeof *data);
   context.f.free(data);
+  auto wipeSealed = qScopeGuard([&] {
+    if (!sealed.isEmpty()) crypto_wipe(sealed.data(), size_t(sealed.size()));
+  });
   check(rc, "unsealing");
   if (sealed.size() != 32) fail(QStringLiteral("Invalid TPM slot"));
   return secretFrom(sealed);

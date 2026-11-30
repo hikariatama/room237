@@ -585,9 +585,15 @@ void GalleryView::paintCorners(QPainter &painter, const QRect &rect) {
     }
     const QImage image = base.toImage();
     corners_[0] = base;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
     corners_[1] = QPixmap::fromImage(image.flipped(Qt::Horizontal));
     corners_[2] = QPixmap::fromImage(image.flipped(Qt::Vertical));
     corners_[3] = QPixmap::fromImage(image.flipped(Qt::Horizontal | Qt::Vertical));
+#else
+    corners_[1] = QPixmap::fromImage(image.mirrored(true, false));
+    corners_[2] = QPixmap::fromImage(image.mirrored(false, true));
+    corners_[3] = QPixmap::fromImage(image.mirrored(true, true));
+#endif
     for (QPixmap &corner : corners_) corner.setDevicePixelRatio(ratio);
   }
   const qreal size = corners_[0].width() / ratio;

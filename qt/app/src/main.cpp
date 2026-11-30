@@ -21,6 +21,29 @@
 #include <QFileInfo>
 #include <QRegularExpression>
 #include <QIcon>
+#include <algorithm>
+#ifndef Q_OS_WIN
+#include <sys/resource.h>
+#ifdef Q_OS_MACOS
+#include <sys/sysctl.h>
+#endif
+// macOS GUI apps launched by launchd start with a 256-fd soft limit; raise it so parallel workers and Qt thread pools never hit EMFILE.
+static void raiseFileDescriptorLimit() {
+  struct rlimit limit {};
+  if (getrlimit(RLIMIT_NOFILE, &limit) != 0) return;
+  rlim_t target = 10240;
+#ifdef Q_OS_MACOS
+  int maxPerProc = 0;
+  size_t len = sizeof(maxPerProc);
+  if (sysctlbyname("kern.maxfilesperproc", &maxPerProc, &len, nullptr, 0) == 0 && maxPerProc > 0)
+    target = std::min<rlim_t>(target, rlim_t(maxPerProc));
+#endif
+  if (limit.rlim_max != RLIM_INFINITY) target = std::min(target, limit.rlim_max);
+  if (limit.rlim_cur >= target) return;
+  limit.rlim_cur = target;
+  setrlimit(RLIMIT_NOFILE, &limit);
+}
+#endif
 // Usage: room237 [--root DIR] [--profile DIR] [--legacy-profile DIR].
 static int run(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
@@ -34,6 +57,9 @@ static int run(int argc, char **argv) {
       return 0;
     }
   }
+#ifndef Q_OS_WIN
+  raiseFileDescriptorLimit();
+#endif
 #ifdef ROOM237_QA
   if (isQaCoreServer(argc, argv)) return runQaCoreServer(argc, argv);
 #endif

@@ -2,6 +2,9 @@
 // operations, update verification and unpacking.
 #include "album.h"
 #include "album_db.h"
+#include "core.h"
+#include "duplicates.h"
+#include "preload.h"
 #include "xattr.h"
 #include "catalog.h"
 #include "constants.h"
@@ -50,7 +53,10 @@
 #include <QJsonDocument>
 #include <QTemporaryDir>
 #include <QDirIterator>
+#include <QRandomGenerator>
+#include <QRegularExpression>
 #include <condition_variable>
+#include <thread>
 #include <QtTest>
 #include <zlib.h>
 
@@ -1523,6 +1529,176 @@ private Q_SLOTS:
     }
   }
 
+  // A process killed at any moment of a parallel pass (SIGKILL, abort() as in a panic or qFatal, or _Exit) loses no
+  // file: each restart resumes the pass, and once it completes every original is back, byte for byte, under its name.
+  void conversionSurvivesRepeatedKills() {
+    auto fixtureKeys = [] {
+      vault::Keys keys; keys.id = "kill-fixture";
+      keys.master = vault::Secret(QByteArray(32, 'k'));
+      keys.rows = vault::derive(keys.master, "rows"); keys.names = vault::derive(keys.master, "names");
+      return keys;
+    };
+    const QString childRoot = qEnvironmentVariable("ROOM237_TEST_KILL_ROOT");
+    if (!childRoot.isEmpty()) {
+#ifndef Q_OS_WIN
+      struct rlimit noCore {0, 0};
+      setrlimit(RLIMIT_CORE, &noCore);
+#endif
+      AdvancedSettings settings = SettingsStore::get();
+      settings.preload.encryptWorkers = 8;
+      SettingsStore::update(settings);
+      vault::unlock(childRoot, fixtureKeys());
+      FileAccess access(vault::keysFor(childRoot)->filesystem);
+      const int at = qEnvironmentVariableIntValue("ROOM237_TEST_KILL_AT");
+      const QString how = qEnvironmentVariable("ROOM237_TEST_KILL_HOW");
+      auto seen = std::make_shared<std::atomic<int>>(0);
+      access.setHook([at, how, seen](const QString &, const QString &, const QString &) {
+        if (at <= 0 || ++*seen != at) return;
+        if (how == QLatin1String("abort")) std::abort();
+        std::_Exit(42);
+      });
+      ProgressWatch progress;
+      const bool decrypting = vault::VaultFile::load(childRoot)->state == QLatin1String("decrypting") ||
+                              qEnvironmentVariable("ROOM237_TEST_KILL_PASS") == QLatin1String("decrypt");
+      if (decrypting) vault_ops::decrypt(childRoot); else vault_ops::encrypt(childRoot);
+      const QString final = progress.wait({"encrypted", "decrypted", "incomplete"});
+      if (!progress.error.isEmpty()) fprintf(stderr, "pass error: %s\n", qPrintable(progress.error));
+      fflush(stderr);
+      std::_Exit(final == QLatin1String("encrypted") || final == QLatin1String("decrypted") ? 0 : 3);
+    }
+    const quint32 seed = qEnvironmentVariableIsSet("ROOM237_TEST_KILL_SEED") ? quint32(qEnvironmentVariableIntValue("ROOM237_TEST_KILL_SEED")) : 237u;
+    const int rounds = qEnvironmentVariableIsSet("ROOM237_TEST_KILL_ROUNDS") ? qEnvironmentVariableIntValue("ROOM237_TEST_KILL_ROUNDS") : 8;
+    QRandomGenerator random(seed);
+    QTemporaryDir fixture;
+    const QString root = real(fixture);
+    QHash<QString, QByteArray> originals;
+    const auto add = [&](const QString &album, const QString &name, int noise) {
+      const QString dir = album.isEmpty() ? root : path::join(root, album);
+      QDir().mkpath(dir);
+      QString file;
+      if (noise) {
+        QImage picture(noise, noise * 3 / 4, QImage::Format_RGB32);
+        for (int y = 0; y < picture.height(); ++y)
+          for (int x = 0; x < picture.width(); ++x) picture.setPixel(x, y, random.generate());
+        file = path::join(dir, name);
+        QVERIFY(picture.save(file, "PNG"));
+      } else {
+        file = image(dir, name, qRgb(int(random.bounded(256)), int(random.bounded(256)), int(random.bounded(256))));
+      }
+      originals.insert(QDir(root).relativeFilePath(file), readAll(file));
+    };
+    for (int i = 0; i < 3; ++i) add({}, QStringLiteral("root-%1.png").arg(i), i == 0 ? 700 : 0);
+    for (int i = 0; i < 6; ++i) add(QStringLiteral("Trip"), QStringLiteral("trip-%1.png").arg(i), i % 3 == 0 ? 900 : 0);
+    for (int i = 0; i < 4; ++i) add(QStringLiteral("Trip/Day 2"), QStringLiteral("day-%1.png").arg(i), i == 1 ? 800 : 0);
+    for (int i = 0; i < 5; ++i) add(QStringLiteral("Family"), QStringLiteral("family-%1.png").arg(i), i == 4 ? 1000 : 0);
+    vault::VaultFile file; file.id = "kill-fixture"; file.salt = vault::randomBytes(32); file.state = "encrypting"; file.save(root);
+
+    // Conversion entries left in an album: staging, claims, partial copies. None may survive a completed pass.
+    const auto conversionLeftovers = [&] {
+      QStringList out;
+      QDirIterator it(root, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+      while (it.hasNext()) {
+        const QString entry = it.next();
+        if (path::fileName(entry).startsWith(QLatin1String(".room237-vault-")) && path::fileName(entry) != QLatin1String(".room237-vault-setup.lock"))
+          out << QDir(root).relativeFilePath(entry);
+      }
+      return out;
+    };
+    const auto media = [&] {
+      QStringList plain, sealed;
+      QDirIterator it(root, QDir::Files | QDir::Hidden | QDir::System, QDirIterator::Subdirectories);
+      while (it.hasNext()) {
+        const QString entry = it.next(), relative = QDir(root).relativeFilePath(entry);
+        if (relative.split(QLatin1Char('/')).filter(QRegularExpression(QStringLiteral("^\\.room237"))).size()) continue;
+        if (constants::isEncryptedName(entry)) sealed << relative;
+        else if (constants::isMedia(entry)) plain << relative;
+      }
+      plain.sort();
+      return std::pair{plain, sealed};
+    };
+    const auto runChild = [&](const QString &pass, int at, const QString &how, int killAfterMs) {
+      QProcess child;
+      auto environment = QProcessEnvironment::systemEnvironment();
+      environment.insert("ROOM237_TEST_KILL_ROOT", root);
+      environment.insert("ROOM237_TEST_KILL_PASS", pass);
+      environment.insert("ROOM237_TEST_KILL_AT", QString::number(at));
+      environment.insert("ROOM237_TEST_KILL_HOW", how);
+      child.setProcessEnvironment(environment);
+      child.setProcessChannelMode(QProcess::ForwardedErrorChannel);
+      child.start(QCoreApplication::applicationFilePath(), {"conversionSurvivesRepeatedKills"});
+      if (!child.waitForStarted(10000)) return -1;
+      if (killAfterMs >= 0 && !child.waitForFinished(killAfterMs)) child.kill();
+      child.waitForFinished(120000);
+      return child.exitStatus() == QProcess::NormalExit ? child.exitCode() : -2;
+    };
+    const int cycles = qEnvironmentVariableIsSet("ROOM237_TEST_KILL_CYCLES") ? qEnvironmentVariableIntValue("ROOM237_TEST_KILL_CYCLES") : 2;
+    for (int cycle = 0; cycle < cycles; ++cycle) {
+      if (cycle > 0) { vault::VaultFile again; again.id = "kill-fixture"; again.salt = vault::randomBytes(32); again.state = "encrypting"; again.save(root); }
+      for (const QString pass : {QStringLiteral("encrypt"), QStringLiteral("decrypt")}) {
+        // Killed again and again until a restart gets through: every restart first recovers what the last one left.
+        bool complete = false;
+        for (int round = 0; round < rounds && !complete; ++round) {
+          const int method = int(random.bounded(3));
+          const int code = method == 0 ? runChild(pass, 0, {}, int(random.bounded(20, 700)))
+                         : runChild(pass, int(random.bounded(1, 120)), method == 1 ? QStringLiteral("abort") : QStringLiteral("exit"), -1);
+          qInfo("cycle %d %s round %d (%s): exit %d", cycle, qPrintable(pass), round, method == 0 ? "SIGKILL" : method == 1 ? "abort" : "_Exit", code);
+          QVERIFY2(code != 3, "a restarted pass ended incomplete");
+          complete = code == 0 || (pass == QLatin1String("decrypt") && !exists(path::join(root, vault::kVaultFile)));
+        }
+        if (!complete) QCOMPARE(runChild(pass, 0, {}, -1), 0);
+        QVERIFY2(conversionLeftovers().isEmpty(), qPrintable(conversionLeftovers().join(", ")));
+        const auto [plain, sealed] = media();
+        if (pass == QLatin1String("encrypt")) {
+          QVERIFY2(plain.isEmpty(), qPrintable(plain.join(", ")));
+          QVERIFY2(sealed.size() == originals.size(), qPrintable(sealed.join(", ")));
+        } else {
+          QVERIFY2(sealed.isEmpty(), qPrintable(sealed.join(", ")));
+          QStringList expected = originals.keys();
+          expected.sort();
+          QVERIFY2(plain == expected, qPrintable(plain.join(", ")));
+          for (auto it = originals.cbegin(); it != originals.cend(); ++it) QVERIFY2(readAll(path::join(root, it.key())) == it.value(), qPrintable(it.key()));
+          QVERIFY(!exists(path::join(root, vault::kVaultFile)));
+        }
+      }
+    }
+  }
+
+  // Releases up to 8.4.0 published a converted copy first and set its time after: a crash in between left a pair the
+  // recovery did not recognize, and the next pass converted the file again into a duplicate.
+  void recoveryPairsCopiesPublishedBeforeTheirTime() {
+    QTemporaryDir fixture;
+    const QString root = real(fixture), album = path::join(root, "Album");
+    createDir(album);
+    const QString original = image(album, "late.png", qRgb(3, 140, 200));
+    const QByteArray bytes = readAll(original);
+    const qint64 mtime = stat(original).mtimeNs;
+    vault::VaultFile file; file.id = "late-time-fixture"; file.salt = vault::randomBytes(32); file.state = "encrypting"; file.save(root);
+    vault::Keys fixtureKeys; fixtureKeys.id = file.id; fixtureKeys.master = vault::Secret(vault::randomBytes(32));
+    fixtureKeys.rows = vault::derive(fixtureKeys.master, "rows"); fixtureKeys.names = vault::derive(fixtureKeys.master, "names");
+    vault::unlock(root, fixtureKeys);
+    const auto keys = vault::keysFor(root);
+    const auto listed = [&] { QStringList plain, sealed; for (const QString &name : listDir(album)) { if (constants::isEncryptedName(name)) sealed << name; else if (constants::isMedia(name)) plain << name; } return std::pair{plain, sealed}; };
+
+    vault::FileMeta meta; meta.name = "late.png"; meta.mtimeNs = mtime;
+    const QString id = vault::newPhysicalName();
+    vault::encryptFile(*keys, original, path::join(album, id), meta);
+    vault::setModificationTime(path::join(album, id), mtime + 5'000'000'000LL);
+    { ProgressWatch progress; vault_ops::encrypt(root); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("encrypted")); QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error)); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    QCOMPARE(listed().first, QStringList());
+    QCOMPARE(listed().second, QStringList{id});
+    QCOMPARE(stat(path::join(album, id)).mtimeNs, mtime);
+
+    vault::decryptToFile(*keys, path::join(album, id), original);
+    vault::setModificationTime(original, mtime + 7'000'000'000LL);
+    { ProgressWatch progress; vault_ops::decrypt(root); QCOMPARE(progress.wait({"decrypted", "incomplete"}), QString("decrypted")); QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error)); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    QCOMPARE(listed().first, QStringList{"late.png"});
+    QCOMPARE(listed().second, QStringList());
+    QCOMPARE(readAll(original), bytes);
+    QCOMPARE(stat(original).mtimeNs, mtime);
+  }
+
   void vaultMoveJournalSealsMetadataAndRecovers() {
     QTemporaryDir fixture;
     const QString root = real(fixture), source = path::join(root, "src"), target = path::join(root, "dst");
@@ -1995,6 +2171,14 @@ private Q_SLOTS:
         originals.insert(path::join(albumName, path::fileName(file)), readAll(file));
       }
     }
+#ifdef Q_OS_LINUX
+    // Descriptors: the 8.4.0 crash was macOS's 256-descriptor limit running out under parallel workers.
+    const auto openDescriptors = [] { return int(QDir(QStringLiteral("/proc/self/fd")).entryList(QDir::Files | QDir::System).size()); };
+    const int descriptorsBefore = openDescriptors();
+    std::atomic<int> descriptorPeak{descriptorsBefore};
+    std::atomic<bool> sampling{true};
+    std::thread sampler([&] { while (sampling) { descriptorPeak = std::max(descriptorPeak.load(), openDescriptors()); std::this_thread::sleep_for(std::chrono::milliseconds(1)); } });
+#endif
     ProgressWatch progress;
     vault_ops::setup(root, QStringLiteral("long password"), {QStringLiteral("test")}, {}, {}, {});
     QCOMPARE(progress.wait({QStringLiteral("encrypted"), QStringLiteral("incomplete")}), QStringLiteral("encrypted"));
@@ -2009,6 +2193,13 @@ private Q_SLOTS:
     vault_ops::decrypt(root);
     QCOMPARE(progress.wait({QStringLiteral("decrypted"), QStringLiteral("incomplete")}), QStringLiteral("decrypted"));
     for (auto it = originals.cbegin(); it != originals.cend(); ++it) QCOMPARE(readAll(path::join(root, it.key())), it.value());
+#ifdef Q_OS_LINUX
+    sampling = false;
+    sampler.join();
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    qInfo("descriptors: %d before, peak %d with 8 workers, %d after", descriptorsBefore, descriptorPeak.load(), openDescriptors());
+    QVERIFY2(openDescriptors() <= descriptorsBefore + 4, "a pass left descriptors open");
+#endif
     settings.preload.encryptWorkers = 4;
     SettingsStore::update(settings);
   }
@@ -2062,6 +2253,101 @@ private Q_SLOTS:
     QVERIFY(!path::startsWith(QStringLiteral("/ab"), QStringLiteral("/a")));
     QVERIFY(!validFileName(QStringLiteral("a/b")));
     QVERIFY(!validFileName(QStringLiteral("..")));
+  }
+
+  void noRedundantServiceFilesOrLocksInAlbums() {
+    QTemporaryDir fixture;
+    const QString root = real(fixture), album = path::join(root, QStringLiteral("Trip"));
+    createDir(album);
+    const QString a = image(album, QStringLiteral("a.png"), qRgb(11, 22, 33));
+    const QString b = image(album, QStringLiteral("b.png"), qRgb(11, 22, 33));
+    metadata::getFileMetadata(a);
+    metadata::getFileMetadata(b);
+    catalog::rescanInventory(root, std::nullopt);
+    duplicates::findDuplicates(album);
+    QVERIFY(!entryExists(path::join(album, QStringLiteral(".room237-metadata.lock"))));
+    QVERIFY(!entryExists(path::join(album, QStringLiteral(".room237-inventory.lock"))));
+    QVERIFY(!entryExists(path::join(album, QStringLiteral(".room237-duplicates.lock"))));
+    QVERIFY(!entryExists(path::join(metadata::metaDir(album), QStringLiteral("duplicates.sqlite"))));
+    QVERIFY(entryExists(path::join(metadata::metaDir(album), QStringLiteral(".lock"))));
+    duplicates::releaseMemory(root);
+    catalog::releaseMemory(root);
+  }
+
+  void preloadReportsFiniteCandidateTotals() {
+    QTemporaryDir fixture;
+    const QString root = real(fixture);
+    const QString first = path::join(root, QStringLiteral("One"));
+    const QString second = path::join(root, QStringLiteral("Two"));
+    createDir(first);
+    createDir(second);
+    for (int i = 0; i < 6; ++i) {
+      image(first, QStringLiteral("a%1.png").arg(i), qRgb(i * 20, 10, 20));
+      image(second, QStringLiteral("b%1.png").arg(i), qRgb(20, i * 20, 10));
+    }
+    std::mutex eventMutex;
+    std::vector<std::pair<qint64, qint64>> seenTotals;
+    struct SinkReset { ~SinkReset() { host::setEventSink({}); } } sinkReset;
+    host::setEventSink([&](const QString &name, const QJsonValue &payload) {
+      if (name != QLatin1String("preload-progress")) return;
+      const QJsonObject obj = payload.toObject();
+      const qint64 thumbsTotal = obj.value(QLatin1String("thumbnails")).toObject().value(QLatin1String("total")).toInteger();
+      const qint64 metaTotal = obj.value(QLatin1String("metadata")).toObject().value(QLatin1String("total")).toInteger();
+      if (thumbsTotal > 0 || metaTotal > 0) {
+        std::lock_guard lock(eventMutex);
+        seenTotals.emplace_back(thumbsTotal, metaTotal);
+      }
+    });
+    preload::setActiveRoot(root);
+    preload::enqueuePreload(first);
+    preload::enqueuePreload(second);
+    preload::startPreloaderWorker();
+    QVERIFY(preload::lockUntilPreloaded());
+    preload::shutdown();
+    std::lock_guard lock(eventMutex);
+    QVERIFY(!seenTotals.empty());
+    // Phase 1 collects every candidate across all queued albums before releasing workers, so totals start finite.
+    QCOMPARE(seenTotals.front().first, qint64(12));
+    QCOMPARE(seenTotals.front().second, qint64(12));
+    for (const auto &[tTotal, mTotal] : seenTotals) {
+      QCOMPARE(tTotal, qint64(12));
+      QCOMPARE(mTotal, qint64(12));
+    }
+  }
+
+  void vaultShutdownStopsCleanlyAndResumesOnUnlock() {
+    QTemporaryDir fixture;
+    const QString root = real(fixture);
+    std::vector<QByteArray> bytes;
+    for (int i = 0; i < 6; ++i) bytes.push_back(readAll(image(root, QStringLiteral("p%1.png").arg(i), qRgb(15 * i, 40, 80))));
+    {
+      ProgressWatch progress;
+      vault_ops::setup(root, QStringLiteral("long password"), {QStringLiteral("test")}, {}, {}, {});
+      QCOMPARE(progress.wait({QStringLiteral("encrypted"), QStringLiteral("incomplete")}), QStringLiteral("encrypted"));
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    std::atomic<bool> started{false};
+    FileAccess access(vault::keysFor(root)->filesystem);
+    access.setHook([&](const QString &phase, const QString &, const QString &) {
+      if (phase == QLatin1String("before_source_open")) started = true;
+    });
+    vault_ops::decrypt(root);
+    QTRY_VERIFY_WITH_TIMEOUT(started.load(), 5000);
+    // Simulate Cmd+Q from the UI thread while decryption is actively running.
+    vault_ops::shutdown();
+    access.setHook({});
+    QVERIFY(!vault_ops::backgroundPassActive(root));
+    QVERIFY(!vault::keysFor(root));
+    // Re-opening after shutdown resumes decryption cleanly if any .r237 files remained, restoring all bytes intact.
+    if (exists(path::join(root, vault::kVaultFile))) {
+      ProgressWatch progress;
+      vault_ops::unlock(root, QStringLiteral("long password"), QStringLiteral("test"), {}, {}, {});
+      QCOMPARE(progress.wait({QStringLiteral("decrypted"), QStringLiteral("incomplete")}), QStringLiteral("decrypted"));
+      QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error));
+      QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    }
+    QVERIFY(!exists(path::join(root, vault::kVaultFile)));
+    for (int i = 0; i < 6; ++i) QCOMPARE(readAll(path::join(root, QStringLiteral("p%1.png").arg(i))), bytes[size_t(i)]);
   }
 
 private:

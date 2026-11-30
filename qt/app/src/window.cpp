@@ -43,8 +43,10 @@
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QUrl>
+#include <QUuid>
 #include <QVBoxLayout>
 #include <QWindow>
+#include "core.h"
 #include "secure_media.h"
 #include "vault_ops.h"
 static const QStringList kMediaExtensions = {QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("png"), QStringLiteral("webp"), QStringLiteral("avif"), QStringLiteral("gif"), QStringLiteral("bmp"), QStringLiteral("heic"), QStringLiteral("heif"), QStringLiteral("tif"), QStringLiteral("tiff"), QStringLiteral("mp4"), QStringLiteral("mov"), QStringLiteral("mkv"), QStringLiteral("webm"), QStringLiteral("avi"), QStringLiteral("flv"), QStringLiteral("m4v"), QStringLiteral("ogg"), QStringLiteral("ogv"), QStringLiteral("wmv"), QStringLiteral("mpg"), QStringLiteral("mpeg"), QStringLiteral("3gp"), QStringLiteral("mts"), QStringLiteral("m2ts")};
@@ -171,7 +173,7 @@ MainWindow::MainWindow(const QString &profile, const QString &root, const QStrin
   coverRefresh_.setSingleShot(true);
   coverRefresh_.setInterval(600);
   connect(&coverRefresh_, &QTimer::timeout, this, [this] {
-    if (albumsReady_ && !model_.root.isEmpty()) model_.refreshAlbums();
+    if (albumsReady_ && !model_.root.isEmpty() && !vaultPass_) model_.refreshAlbums();
   });
   duplicateProbe_.setSingleShot(true);
   duplicateProbe_.setInterval(800);
@@ -712,8 +714,9 @@ void MainWindow::onEvent(const QString &name, const QJsonValue &payload) {
       preloadRunning_ = false;
     } else {
       preloadRunning_ = true;
-      // A handful of new files is processed behind the gallery; the screen is for a library being indexed.
-      if (o.value(QLatin1String("active_actions")).toInt() >= 100) preload_->setStages(thumbsDone, thumbsTotal, metaDone, metaTotal);
+      // A handful of new files is processed behind the gallery; once the indexing screen is active, keep updating
+      // it all the way to completion instead of dismissing early when remaining work drops below 100.
+      if (preload_->isActive() || o.value(QLatin1String("active_actions")).toInt() >= 100) preload_->setStages(thumbsDone, thumbsTotal, metaDone, metaTotal);
       else preload_->finish();
     }
   }
@@ -1106,7 +1109,7 @@ void MainWindow::followActiveAlbum() {
   }
   const AlbumInfo *same = model_.albumById(model_.album);
   if (same && (activeDirectoryId_.isEmpty() || same->directoryId == activeDirectoryId_)) {
-    activeDirectoryId_ = same->directoryId;
+    if (!same->directoryId.isEmpty()) activeDirectoryId_ = same->directoryId;
     activeMissingAfter_ = -1;
     return;
   }
@@ -1114,9 +1117,10 @@ void MainWindow::followActiveAlbum() {
   if (!activeDirectoryId_.isEmpty())
     for (const AlbumInfo &album : model_.albums)
       if (album.directoryId == activeDirectoryId_) moved = &album;
-  // A listing that ran during a move can miss the album at both places. Only a listing started after
-  // the miss was seen may close the album; answers to older listings are ignored.
-  if (!moved && !same && !activeDirectoryId_.isEmpty()) {
+  // A listing that ran during a move can miss the album at both places or drop its directoryId mid-walk.
+  // Only a listing started after the miss was seen may close or replace the album; answers to older listings are ignored.
+  const bool identityMissing = !same || same->directoryId.isEmpty();
+  if (!moved && identityMissing && !activeDirectoryId_.isEmpty()) {
     if (activeMissingAfter_ < 0) {
       activeMissingAfter_ = model_.listingsStarted();
       QTimer::singleShot(400, this, [this] { model_.refreshAlbums(); });
@@ -1129,7 +1133,7 @@ void MainWindow::followActiveAlbum() {
   viewer_->closeViewer();
   if (!moved) {
     if (same) {
-      activeDirectoryId_ = same->directoryId;  // Another folder took the name.
+      if (!same->directoryId.isEmpty()) activeDirectoryId_ = same->directoryId;  // Another folder took the name.
       if (duplicatesVisible()) showDuplicates(false);
       gallery_->clearSelection();
       model_.reload([this] { updateStatus(); probeDuplicates(); });
@@ -1219,6 +1223,7 @@ void MainWindow::activateAlbum(const QString &id, std::function<void()> done) {
   });
 }
 void MainWindow::probeDuplicates() {
+  if (vaultPass_) return;
   const QString id = model_.album;
   const AlbumInfo *album = model_.albumById(id);
   if (!album || model_.favoritesAlbum) return;
@@ -1340,10 +1345,13 @@ void MainWindow::scheduleReconcile(const QString &directory) {
   if (!reconcileTimer_.isActive()) reconcileTimer_.start();
 }
 void MainWindow::reconcileNow() {
+  if (closing_) return;
   if (!model_.root.isEmpty() && !QFileInfo(model_.root).isDir()) {
     showMissingRoot(model_.root);
     return;
   }
+  // Defer watcher reconciles while bulk encryption/decryption is rewriting files on disk; onVaultProgress flushes them.
+  if (vaultPass_) return;
   // Every wakeup is checked against the disk, including changes made during the app's own operations.
   const QSet<QString> albums = reconcileAlbums_;
   const bool root = reconcileRoot_;
@@ -1406,6 +1414,10 @@ void MainWindow::afterMutation(const QStringList &albums, std::function<void()> 
     });
 }
 void MainWindow::moveItems(const QVector<MediaItem> &items, const QString &targetId, std::function<void(QString)> done) {
+  if (vaultPass_) {
+    if (done) done(QStringLiteral("vault pass active"));
+    return;
+  }
   const AlbumInfo *target = model_.albumById(targetId);
   if (!target || items.isEmpty()) {
     if (done) done(QStringLiteral("no target or empty"));
@@ -1460,6 +1472,10 @@ void MainWindow::moveItems(const QVector<MediaItem> &items, const QString &targe
   (*step)(0);
 }
 void MainWindow::deleteItems(const QVector<MediaItem> &items, std::function<void(QString)> done) {
+  if (vaultPass_) {
+    if (done) done(QStringLiteral("vault pass active"));
+    return;
+  }
   if (items.isEmpty()) {
     if (done) done(QStringLiteral("empty"));
     return;
@@ -1702,12 +1718,20 @@ void MainWindow::refresh(std::function<void()> done) {
   afterMutation({}, std::move(done));
 }
 void MainWindow::moveAlbum(const QString &albumId, const QString &parentId, std::function<void(QString)> done) {
+  if (vaultPass_) {
+    if (done) done(QStringLiteral("vault pass active"));
+    return;
+  }
   core_.call(QStringLiteral("move_album"), {{QStringLiteral("rootDir"), model_.root}, {QStringLiteral("albumId"), albumId}, {QStringLiteral("newParentId"), parentId.isEmpty() ? QJsonValue() : QJsonValue(parentId)}}, [this, done = std::move(done), albumId](const QJsonValue &result, const QString &error) {
     if (!error.isEmpty()) qWarning("move album: %s", qPrintable(error));
     followRenamedAlbum(albumId, error.isEmpty() ? result.toObject().value(QLatin1String("newRelativePath")).toString() : QString(), error, std::move(done));
   });
 }
 void MainWindow::renameAlbum(const QString &albumId, const QString &name, std::function<void(QString)> done) {
+  if (vaultPass_) {
+    if (done) done(QStringLiteral("vault pass active"));
+    return;
+  }
   core_.call(QStringLiteral("rename_album"), {{QStringLiteral("rootDir"), model_.root}, {QStringLiteral("albumId"), albumId}, {QStringLiteral("newName"), name}}, [this, albumId, done = std::move(done)](const QJsonValue &result, const QString &error) {
     // The core trims the name and replaces path separators, so the new id comes from its answer.
     followRenamedAlbum(albumId, error.isEmpty() ? result.toObject().value(QLatin1String("newRelativePath")).toString() : QString(), error, std::move(done));
@@ -1729,6 +1753,10 @@ void MainWindow::followRenamedAlbum(const QString &from, const QString &to, cons
   });
 }
 void MainWindow::deleteAlbum(const QString &albumId, std::function<void(QString)> done) {
+  if (vaultPass_) {
+    if (done) done(QStringLiteral("vault pass active"));
+    return;
+  }
   core_.call(QStringLiteral("delete_album"), {{QStringLiteral("rootDir"), model_.root}, {QStringLiteral("albumId"), albumId}}, [this, albumId, done = std::move(done)](const QJsonValue &, const QString &error) {
     if (error.isEmpty() && (model_.album == albumId || model_.album.startsWith(albumId + QLatin1Char('/')))) {
       model_.album.clear();
@@ -1840,13 +1868,16 @@ void MainWindow::pasteFromClipboard() {
     if (url.isLocalFile() && isMediaFile(url.toLocalFile())) paths << url.toLocalFile();
   if (paths.isEmpty() && mime->hasImage()) {
     const QImage image = qvariant_cast<QImage>(mime->imageData());
-    const QString directory = QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation)).filePath(QStringLiteral("room237-paste"));
+    const QString directory = QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation)).filePath(QStringLiteral("room237-paste-") + QUuid::createUuid().toString(QUuid::Id128));
     QDir().mkpath(directory);
+    QFile::setPermissions(directory, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
     const QString file = QDir(directory).filePath(QStringLiteral("pasted-%1.png").arg(QDateTime::currentMSecsSinceEpoch()));
     if (image.save(file, "PNG")) {
-      importPaths({file}, model_.album, [file](const QString &) { QFile::remove(file); });
+      QFile::setPermissions(file, QFile::ReadOwner | QFile::WriteOwner);
+      importPaths({file}, model_.album, [directory](const QString &) { QDir(directory).removeRecursively(); });
       return;
     }
+    QDir(directory).removeRecursively();
   }
   if (!paths.isEmpty()) importPaths(paths, model_.album);
 }
@@ -2114,7 +2145,7 @@ void MainWindow::resetRoot() {
   showStartScreens();
 }
 bool MainWindow::galleryKeysAllowed() const {
-  if (locked_ || unfocused_ || viewer_->isOpen() || duplicatesVisible() || !allowOpen_) return false;
+  if (locked_ || unfocused_ || viewer_->isOpen() || duplicatesVisible() || !allowOpen_ || preload_->isVisible() || batchRunning_ || vaultPass_) return false;
   for (Popover *popover : host_->findChildren<Popover *>(Qt::FindDirectChildrenOnly))
     if (popover->isOpen()) return false;
   return true;
@@ -2235,9 +2266,21 @@ void MainWindow::moveEvent(QMoveEvent *event) {
 }
 void MainWindow::closeEvent(QCloseEvent *event) {
   closing_ = true;
+  reconcileTimer_.stop();
+  vaultRefresh_.stop();
+  thumbRefresh_.stop();
+  coverRefresh_.stop();
+  duplicateProbe_.stop();
+  inactivity_.stop();
+  workersSave_.stop();
+  saveTimer_.stop();
+  windowStateTimer_.stop();
+  watcher_.stop();
+  if (viewer_->isOpen()) viewer_->closeViewer();
+  pipeline_.clear();
   saveUiState();
   SecureMedia::clearExports();
-  core::vault_ops::lockAll();
+  core::shutdown();
   QMainWindow::closeEvent(event);
 }
 void MainWindow::changeEvent(QEvent *event) {
@@ -2384,6 +2427,12 @@ void MainWindow::dropVaultPass() {
 void MainWindow::lockVault() {
   const QString root = vaultRoot_;
   dropVaultPass();
+  reconcileTimer_.stop();
+  reconcileAlbums_.clear();
+  reconcileRoot_ = false;
+  thumbRefresh_.stop();
+  coverRefresh_.stop();
+  duplicateProbe_.stop();
   core_.call(QStringLiteral("vault_lock"), {{QStringLiteral("root"), root}});
   Popover::closeAll(host_);
   viewer_->closeViewer();
@@ -2466,17 +2515,21 @@ void MainWindow::onVaultProgress(const QJsonObject &o) {
   const bool running = phase == QLatin1String("encrypting") || phase == QLatin1String("decrypting");
   if (running) {
     vaultPass_ = true;
-    // Like indexing, the processing screen is for a whole root; a few files are converted behind the gallery. It waits
-    // for the setup to close: the screen closes every dialog, and the setup shows the recovery key.
+    duplicateProbe_.stop();
+    coverRefresh_.stop();
+    // The processing screen appears after a 500ms grace period so tiny operations never flash, while larger or slower
+    // conversions (including small counts of large videos) cleanly block conflicting room actions. It waits for the
+    // setup dialog to close so the recovery key remains visible.
     bool setupOpen = false;
     for (const HardeningSetup *setup : host_->findChildren<HardeningSetup *>()) setupOpen |= setup->isOpen();
-    if (total >= 100 && !setupOpen) preload_->setVault(phase == QLatin1String("encrypting") ? t("vault.overlay.encrypting") : t("vault.overlay.decrypting"), done, total);
-    if (total > 0 && !vaultRefresh_.isActive()) vaultRefresh_.start();
+    if (total > 0 && !setupOpen) preload_->setVault(phase == QLatin1String("encrypting") ? t("vault.overlay.encrypting") : t("vault.overlay.decrypting"), done, total);
+    if (total > 0 && !preload_->isVisible() && !vaultRefresh_.isActive()) vaultRefresh_.start();
     return;
   }
   vaultPass_ = false;
   preload_->finishVault();
   vaultRefresh_.stop();
+  if ((reconcileRoot_ || !reconcileAlbums_.isEmpty()) && !reconcileTimer_.isActive()) reconcileTimer_.start(250);
   const int toast = std::exchange(vaultToast_, 0);
   const auto sealed = std::exchange(sealToasts_, {});
   const auto finish = [this](int id, ToastHost::Kind kind, const QString &text, const QByteArray &icon) {

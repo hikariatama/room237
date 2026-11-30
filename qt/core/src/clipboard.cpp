@@ -23,21 +23,23 @@ void setClipboardFiles(const QStringList &paths) {
     urls << QUrl::fromLocalFile(p);
   }
   auto publish = [urls] {
+    auto *clip = QGuiApplication::clipboard();
+    if (!clip) return;
     auto *data = new QMimeData;
     data->setUrls(urls);
 #if defined(Q_OS_LINUX)
     QByteArray gnome("copy");
     for (const QUrl &url : urls) gnome += '\n' + url.toEncoded();
-    data->setData(QStringLiteral("x-special/gnome-copied-files"), gnome + '\n');
+    data->setData(QStringLiteral("x-special/gnome-copied-files"), gnome);
 #elif defined(Q_OS_WIN)
     const quint32 copy = 1;  // DROPEFFECT_COPY
     data->setData(QStringLiteral("application/x-qt-windows-mime;value=\"Preferred DropEffect\""), QByteArray(reinterpret_cast<const char *>(&copy), sizeof copy));
 #endif
-    QGuiApplication::clipboard()->setMimeData(data);
+    clip->setMimeData(data);
   };
   // QClipboard belongs to the interface thread.
-  auto *app = QCoreApplication::instance();
-  if (!app) fail(QStringLiteral("Clipboard is unavailable"));
+  auto *app = qobject_cast<QGuiApplication *>(QCoreApplication::instance());
+  if (!app || !QGuiApplication::clipboard()) fail(QStringLiteral("Clipboard is unavailable"));
   if (QThread::currentThread() == app->thread()) publish();
   else QMetaObject::invokeMethod(app, publish, Qt::BlockingQueuedConnection);
 }

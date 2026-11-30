@@ -83,7 +83,21 @@ def earlier_root():
     check("root: the late answer about the earlier root is dropped", [x["id"] for x in st["albums"]] == ["OnlyB"], [x["id"] for x in st["albums"]])
     check("root: the open root stays the new one", st["root"] == str(other.resolve()), st["root"])
     r.close()
-for case in [dict(stale=stale_second_miss, confirmed=confirmed_miss, root=earlier_root)[n] for n in sys.argv[3:]] or (stale_second_miss, confirmed_miss, earlier_root):
+def missing_id_before_rename():
+    r = Run("missing-id-before-rename"); a = r.app
+    a.op("activate", album="Open"); a.op("wait_ready"); time.sleep(1.5)
+    n = r.count()
+    # A walk that lost the open album's directory_id mid-rename must not wipe activeDirectoryId_ before the new name lands.
+    r.arm(strip_id={str(n + 1): ["Open"]})
+    a.op("albums_refresh")
+    check("missing id: stripped walk answered", wait(lambda: r.count() >= n + 1, 6), r.count())
+    time.sleep(.15)
+    check("missing id: album stays open on stripped walk", a.op("state")["active"] == "Open", a.op("state")["active"])
+    (r.root / "Open").rename(r.root / "Renamed")
+    check("missing id: open album still follows the rename", wait(lambda: a.op("state")["active"] == "Renamed", 8), a.op("state")["active"])
+    check("missing id: files still listed", wait(lambda: a.op("state")["total"] == 3, 6), a.op("state")["total"])
+    r.close()
+for case in [dict(stale=stale_second_miss, confirmed=confirmed_miss, root=earlier_root, missing_id=missing_id_before_rename)[n] for n in sys.argv[3:]] or (stale_second_miss, confirmed_miss, earlier_root, missing_id_before_rename):
     try: case()
     except Exception:
         results.append(dict(case=getattr(case, "__name__", "?"), ok=False, detail=traceback.format_exc()[-600:])); print("ERROR", traceback.format_exc()[-600:], flush=True)

@@ -43,13 +43,14 @@ signals:
   void retry(const QString &key);
 private:
   void work();
-  void deliver(const QString &key, const QImage &image, bool missing, quint64 epoch);
+  void deliver(const QString &key, const QImage &image, bool missing, quint64 epoch, quint64 clearEpoch);
   void trim();
   struct Entry { QImage image; qint64 touched = 0; };
   QHash<QString, Entry> cache_;
   qint64 clock_ = 0, bytes_ = 0, budget_, decoded_ = 0;
   QSet<QString> missing_;
   quint64 missingEpoch_ = 0;  // Bumped by forgetMissing(); read by workers under mutex_.
+  quint64 clearEpoch_ = 0;    // Bumped by clear(); prevents in-flight decrypted previews from re-entering cache after lock.
   std::mutex mutex_;
   std::condition_variable wake_;
   std::deque<ThumbRequest> queue_;

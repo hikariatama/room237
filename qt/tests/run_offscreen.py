@@ -211,6 +211,9 @@ def main():
         m.run(name, command, env, 1500 if name == 'update' else 900)
         shutil.rmtree(fixture, ignore_errors=True)
     counts = m.save()
+    for row in m.rows:
+        if row['status'] != 'passed':
+            print(f"{row['status'].upper()} {row['name']}: {row.get('reason', '')}", file=sys.stderr)
     print(json.dumps(counts))
     return 1 if counts['failed'] else 0
 

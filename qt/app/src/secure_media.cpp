@@ -10,6 +10,7 @@
 #include <QUuid>
 #include <mutex>
 #ifndef Q_OS_WIN
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -18,6 +19,15 @@ namespace SecureMedia {
 namespace {
 std::mutex exportMutex;
 QString exportDir;
+
+bool createPrivateDir(const QString &dir) {
+#ifndef Q_OS_WIN
+  if (::mkdir(QFile::encodeName(dir).constData(), 0700) == 0) return true;
+#endif
+  if (!QDir().mkpath(dir)) return false;
+  QFile::setPermissions(dir, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+  return true;
+}
 }  // namespace
 
 bool isSealed(const QString &path) { return core::vault::isEncryptedFile(path); }
@@ -48,19 +58,28 @@ QString exportCopy(const QString &path, const QString &originalName, QString *er
   {
     std::lock_guard lock(exportMutex);
     if (exportDir.isEmpty()) {
-      exportDir = QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation)).filePath(QStringLiteral("room237-export-") + QUuid::createUuid().toString(QUuid::Id128));
-      QDir().mkpath(exportDir);
-      QFile::setPermissions(exportDir, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+      const QString candidate = QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation)).filePath(QStringLiteral("room237-export-") + QUuid::createUuid().toString(QUuid::Id128));
+      if (!createPrivateDir(candidate)) {
+        if (error) *error = QStringLiteral("Cannot create private export directory");
+        return {};
+      }
+      exportDir = candidate;
     }
     dir = exportDir;
   }
-  // One folder per copy keeps the original name even when two files share it.
+  // One private folder per copy keeps the original name even when two files share it.
   const QString folder = QDir(dir).filePath(QUuid::createUuid().toString(QUuid::Id128).left(12));
-  QDir().mkpath(folder);
-  const QString target = QDir(folder).filePath(QFileInfo(originalName).fileName());
+  if (!createPrivateDir(folder)) {
+    if (error) *error = QStringLiteral("Cannot create private export folder");
+    return {};
+  }
+  QString safeName = QFileInfo(originalName).fileName();
+  if (!core::validFileName(safeName)) safeName = QStringLiteral("file");
+  const QString target = QDir(folder).filePath(safeName);
   try {
     core::vault::decryptToFile(*keys, path, target);
   } catch (const std::exception &failure) {
+    QDir(folder).removeRecursively();
     if (error) *error = QString::fromUtf8(failure.what());
     return {};
   }
@@ -79,7 +98,7 @@ void removeStaleExports() {
   // instance of the app made it.
   const QDir temp(QStandardPaths::writableLocation(QStandardPaths::TempLocation));
   const QDateTime cutoff = QDateTime::currentDateTimeUtc().addSecs(-12 * 3600);
-  for (const QFileInfo &entry : temp.entryInfoList({QStringLiteral("room237-export-*")}, QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden | QDir::NoSymLinks)) {
+  for (const QFileInfo &entry : temp.entryInfoList({QStringLiteral("room237-export-*"), QStringLiteral("room237-paste-*")}, QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden | QDir::NoSymLinks)) {
     if (entry.isSymLink() || entry.lastModified().toUTC() > cutoff) continue;
 #ifndef Q_OS_WIN
     if (entry.ownerId() != uint(::getuid())) continue;

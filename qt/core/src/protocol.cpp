@@ -378,4 +378,11 @@ QJsonValue dispatch(const QString &method, const QJsonObject &params) {
   return result;
 }
 
+void shutdown() {
+  preload::shutdown();
+  vault_ops::shutdown();
+  duplicates::releaseMemory({});
+  catalog::releaseMemory({});
+}
+
 }  // namespace core

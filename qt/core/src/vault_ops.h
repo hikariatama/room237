@@ -18,6 +18,9 @@ QJsonObject unlock(const QString &root, const QString &password, const QString &
 QJsonObject resume(const QString &root, const QString &kind, const QString &reason, const QString &pin);
 void lock(const QString &root);
 void lockAll();
+// Stops starting new items in active encryption/decryption passes, waits for in-flight atomic file operations
+// to settle, and wipes all keys and password-derived secrets in memory. Safe to call on app exit (Cmd+Q).
+void shutdown();
 // Encrypts every plain media file of the root; resumes after a crash. Runs in the background and reports
 // "vault-progress" events. Files that appear later are encrypted by the next pass.
 void encrypt(const QString &root);
@@ -25,6 +28,7 @@ void encrypt(const QString &root);
 void decrypt(const QString &root);
 // Tests synchronize destruction/restart with release of the pass's handles, after its final progress notification.
 bool backgroundPassActive(const QString &root);
+bool anyBackgroundPassActive();
 // A new second factor for this device after a fingerprint change or on another computer, unlocked with the recovery key.
 void addFactor(const QString &root, const QString &kind, const QString &reason, const QString &pin);
 // Whether `password` opens the vault; for confirmations before removing encryption.
