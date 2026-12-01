@@ -113,7 +113,7 @@ void openCentered(Popover *popover) {
 
 // --- Setup ---------------------------------------------------------------------------------------------------------
 
-HardeningSetup::HardeningSetup(QWidget *host, CoreClient *core, const QString &root, bool offerDecoy, std::function<void()> started)
+HardeningSetup::HardeningSetup(QWidget *host, CoreClient *core, const QString &root, bool offerDecoy, std::function<void(int)> started)
     : Popover(host, DialogSurface), core_(core), root_(root), started_(std::move(started)) {
   setDismissOnOutside(false);
   pages_ = new QStackedLayout(content_);
@@ -378,7 +378,7 @@ void HardeningSetup::submit() {
       again->setObjectName(QStringLiteral("hardeningSetup"));
       again->presentRecoveryKey(value.toObject().value(QLatin1String("recoveryKey")).toString());
       openCentered(again);
-      if (started) started();
+      if (started) started(value.toObject().value(QLatin1String("report")).toInt(-1));
       return;
     }
     self->encrypt_->setBusy(false);
@@ -401,7 +401,7 @@ void HardeningSetup::submit() {
     for (QLineEdit *field : {self->password_, self->repeat_, self->decoy_, self->pin_})
       if (field) field->clear();
     self->showRecoveryKey(value.toObject().value(QLatin1String("recoveryKey")).toString());
-    if (self->started_) self->started_();
+    if (self->started_) self->started_(value.toObject().value(QLatin1String("report")).toInt(-1));
   });
 }
 void HardeningSetup::presentRecoveryKey(const QString &key) {
@@ -453,7 +453,7 @@ EncryptOffer::EncryptOffer(QWidget *host, const QString &rootName, std::function
 
 // --- Removal -------------------------------------------------------------------------------------------------------
 
-RemoveEncryption::RemoveEncryption(QWidget *host, CoreClient *core, const QString &root, std::function<void()> started) : Popover(host, DialogSurface) {
+RemoveEncryption::RemoveEncryption(QWidget *host, CoreClient *core, const QString &root, std::function<void(int)> started) : Popover(host, DialogSurface) {
   auto *layout = new QVBoxLayout(content_);
   layout->setContentsMargins(20, 20, 20, 20);
   layout->setSpacing(10);
@@ -489,7 +489,7 @@ RemoveEncryption::RemoveEncryption(QWidget *host, CoreClient *core, const QStrin
         return;
       }
       password->clear();
-      core->call(QStringLiteral("vault_decrypt"), {{QStringLiteral("root"), root}}, [self, error, remove, resize, started](const QJsonValue &, const QString &failure) {
+      core->call(QStringLiteral("vault_decrypt"), {{QStringLiteral("root"), root}}, [self, error, remove, resize, started](const QJsonValue &value, const QString &failure) {
         if (!self) return;
         remove->setBusy(false);
         remove->setEnabled(true);
@@ -499,7 +499,7 @@ RemoveEncryption::RemoveEncryption(QWidget *host, CoreClient *core, const QStrin
           return;
         }
         self->closeNow();
-        if (started) started();
+        if (started) started(value.toObject().value(QLatin1String("report")).toInt(-1));
       });
     });
   };

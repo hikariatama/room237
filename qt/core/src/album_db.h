@@ -23,6 +23,8 @@ void initializeLegacy(const QString &path);
 AlbumMeta subset(const QString &path, const QStringList &names, bool related);
 void patch(const QString &path, const QStringList &names, const AlbumMeta &album);
 void remove(const QString &path, const QStringList &names);
+// The names of all rows and ignored pairs, without decoding a row.
+QStringList recordedNames(const QString &path);
 void ignorePairs(const QString &path, const QStringList &names);
 bool clearIgnores(const QString &path);
 std::optional<FileMetaEntry> readFile(const QString &path, const QString &name);

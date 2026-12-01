@@ -297,7 +297,7 @@ ImportResult addMediaFilesBlocking(const QString &dir, const std::vector<Incomin
             copied << own;
             continue;
           }
-          TempFile temporary(dir, QStringLiteral(".tmp"));
+          TempFile temporary(dir, kImportPrefix);
           QFile in(source);
           if (!in.open(QIODevice::ReadOnly)) fail(in.errorString());
           QFile out(temporary.path());
@@ -311,7 +311,7 @@ ImportResult addMediaFilesBlocking(const QString &dir, const std::vector<Incomin
           copied << persist(temporary, name);
           lastPublished = path::join(dir, copied.last());
         } else if (file.data) {
-          TempFile temporary(dir, QStringLiteral(".tmp"));
+          TempFile temporary(dir, kImportPrefix);
           temporary.write(*file.data);
           temporary.syncOrdered();
           copied << persist(temporary, name);

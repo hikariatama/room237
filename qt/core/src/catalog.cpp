@@ -570,6 +570,9 @@ int scanAlbumIfNeeded(const QString &root, const QString &album, bool force, con
     tx.commit();
     batch.clear();
   };
+  // Taken before the listing: if the folder changes during it, the stored signature is cleared so the next listing
+  // rescans instead of caching a partial view.
+  const QString scannedSignature = signature();
   const QSet<QString> hidden = metadata::hiddenHeicNames(album);
   for (const DirEntry &entry : readDir(album)) {
     const QString path = path::join(album, entry.name);
@@ -583,7 +586,8 @@ int scanAlbumIfNeeded(const QString &root, const QString &album, bool force, con
     auto guard = metadata::lockMetadataForWrite({album});
     db::Transaction tx(conn, db::Behavior::Immediate);
     conn.execute(QStringLiteral("DELETE FROM media WHERE album=?1 AND seen<>?2"), {id, generation});
-    conn.execute(QStringLiteral("INSERT INTO scanned(album,generation,signature) VALUES(?1,?2,?3) ON CONFLICT(album) DO UPDATE SET generation=excluded.generation,signature=excluded.signature"), {id, generation, signature()});
+    conn.execute(QStringLiteral("INSERT INTO scanned(album,generation,signature) VALUES(?1,?2,?3) ON CONFLICT(album) DO UPDATE SET generation=excluded.generation,signature=excluded.signature"),
+                 {id, generation, signature() == scannedSignature ? scannedSignature : QString()});
     tx.commit();
   }
   removePending(root, id, pending);

@@ -11,8 +11,8 @@ bool isSealed(const QString &path);
 QByteArray read(const QString &path, qint64 limit = qint64(1) << 30);
 // Random-access plaintext for the video player; nullptr when the file cannot be decrypted.
 std::unique_ptr<QIODevice> open(const QString &path);
-// A decrypted copy under its original name in this run's export folder, for the clipboard, a drag or another app.
-// Empty with `error` set on failure.
+// A decrypted copy under its original name in this run's export folder, for the clipboard, a drag or another app; a
+// file of an encrypted root that is not sealed yet is copied as it is. Empty with `error` set on failure.
 QString exportCopy(const QString &path, const QString &originalName, QString *error = nullptr);
 // Removes every decrypted copy; called when the room locks and when the app quits.
 void clearExports();

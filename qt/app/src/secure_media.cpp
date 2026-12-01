@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <stdexcept>
 #include <QStandardPaths>
 #include <QUuid>
 #include <mutex>
@@ -77,7 +78,10 @@ QString exportCopy(const QString &path, const QString &originalName, QString *er
   if (!core::validFileName(safeName)) safeName = QStringLiteral("file");
   const QString target = QDir(folder).filePath(safeName);
   try {
-    core::vault::decryptToFile(*keys, path, target);
+    // A file the pass has not sealed yet is copied as it is: handing out its own path would let a drag move it out
+    // of the room, and the path dies once the pass renames the file.
+    if (isSealed(path)) core::vault::decryptToFile(*keys, path, target);
+    else if (!QFile::copy(path, target) || !QFile::setPermissions(target, QFile::ReadOwner | QFile::WriteOwner)) throw std::runtime_error("Cannot copy " + QFileInfo(path).fileName().toStdString());
   } catch (const std::exception &failure) {
     QDir(folder).removeRecursively();
     if (error) *error = QString::fromUtf8(failure.what());

@@ -173,8 +173,9 @@ void enrich(QJsonValue &value) {
 }
 
 // Media added to an unlocked encrypted root are encrypted by a background pass. While encryption is being removed
-// they stay plain: a pass here would turn the root back to encrypting halfway through.
-void encryptArrivals(const QString &album) {
+// they stay plain: a pass here would turn the root back to encrypting halfway through. Adds "sealing" to the answer
+// when a pass will encrypt them, with "report": the end of that pass is reported under a greater number.
+void encryptArrivals(const QString &album, QJsonObject *answer = nullptr, bool expectOnly = false) {
   const auto root = vault::vaultRoot(album);
   if (!root || !vault::keysFor(*root)) return;
   try {
@@ -182,8 +183,15 @@ void encryptArrivals(const QString &album) {
   } catch (const Error &) {
     return;
   }
-  vault_ops::encrypt(*root);
+  if (expectOnly) return vault_ops::expectArrivals(*root);
+  const auto report = vault_ops::encrypt(*root);
+  if (answer && report) {
+    answer->insert(QStringLiteral("sealing"), true);
+    answer->insert(QStringLiteral("report"), *report);
+  }
 }
+
+
 
 QJsonValue run(const QString &method, const QJsonObject &p) {
   const QByteArray m = method.toUtf8();
@@ -282,9 +290,26 @@ QJsonValue run(const QString &method, const QJsonObject &p) {
   }
   if (m == "reset_duplicates") return qint64(maintenance::resetDuplicates(str(p, "rootDir")));
   if (m == "add_media_files") {
-    const QJsonObject result = album::addMediaFiles(str(p, "dir"), album::IncomingFile::fromJson(at(p, "files"))).toJson();
-    encryptArrivals(str(p, "dir"));
-    return result;
+    const QString dir = str(p, "dir");
+    // Plain files are not copied into a locked encrypted root, nor into one whose lock waits for a pass: nothing could
+    // encrypt them until the next unlock. A lock that comes during the copy waits for it.
+    const auto vaultRoot = vault::vaultRoot(dir);
+    if (vaultRoot && !vault_ops::beginArrivals(*vaultRoot)) fail(QStringLiteral("This library is locked"));
+    QStringList publishedFiles;
+    try {
+      // A pass running now reports only after one that sees these files: its final check would find them plain.
+      encryptArrivals(dir, nullptr, true);
+      const album::ImportResult imported = album::addMediaFiles(dir, album::IncomingFile::fromJson(at(p, "files")));
+      for (const auto &entry : imported.added) publishedFiles << path::join(dir, entry.name);
+      QJsonObject result = imported.toJson();
+      if (vaultRoot) vault_ops::markPublished(publishedFiles);
+      encryptArrivals(dir, &result);
+      if (vaultRoot) vault_ops::endArrivals(*vaultRoot);
+      return result;
+    } catch (...) {
+      if (vaultRoot) vault_ops::endArrivals(*vaultRoot);
+      throw;
+    }
   }
   if (m == "clear_room237_artifacts") return qint64(maintenance::clearRoom237Artifacts(str(p, "rootDir")));
   if (m == "set_media_favorite") return metadata::setMediaFavorite(str(p, "path"), flag(p, "favorite")).toJson();
@@ -349,12 +374,12 @@ QJsonValue run(const QString &method, const QJsonObject &p) {
     return QJsonValue();
   }
   if (m == "vault_encrypt") {
-    vault_ops::encrypt(str(p, "root"));
-    return QJsonValue();
+    const auto report = vault_ops::encrypt(str(p, "root"));
+    return report ? QJsonValue(QJsonObject{{QStringLiteral("report"), *report}}) : QJsonValue();
   }
   if (m == "vault_decrypt") {
-    vault_ops::decrypt(str(p, "root"));
-    return QJsonValue();
+    const auto report = vault_ops::decrypt(str(p, "root"));
+    return report ? QJsonValue(QJsonObject{{QStringLiteral("report"), *report}}) : QJsonValue();
   }
   if (m == "vault_add_factor") {
     vault_ops::addFactor(str(p, "root"), str(p, "kind"), optStr(p, "reason").value_or(QString()), optStr(p, "pin").value_or(QString()));

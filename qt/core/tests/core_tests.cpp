@@ -796,6 +796,223 @@ private Q_SLOTS:
     QVERIFY(metadata::readFileEntry(path::join(renamed, "private-name.png"))->favorite); QVERIFY(!exists(path::join(root, vault::kVaultFile)));
   }
 
+  // Files arriving during a pass queue another one; only the last pass of the chain reports, once nothing plain is
+  // left, and under a number greater than the one the arrival was given.
+  void arrivalsDuringAPassReportOnceWhenSealed() {
+    QTemporaryDir fixture; const QString root = real(fixture), album = path::join(root, "Album"); createDir(album);
+    image(album, "first.png", qRgb(12, 34, 56));
+    vault::VaultFile file; file.id = "security-arrivals-report-once"; file.salt = vault::randomBytes(32); file.state = "encrypting"; file.save(root);
+    vault::Keys keys; keys.id = file.id; keys.master = vault::Secret(vault::randomBytes(32)); keys.rows = vault::derive(keys.master, "rows"); keys.names = vault::derive(keys.master, "names"); vault::unlock(root, keys);
+    std::mutex mutex; std::condition_variable changed; QStringList ends; QList<int> numbers; std::atomic<bool> inactiveAtReport = false;
+    host::setEventSink([&](const QString &name, const QJsonValue &payload) {
+      const QString phase = payload[QLatin1String("phase")].toString();
+      if (name != QLatin1String("vault-progress") || (phase != "encrypted" && phase != "decrypted" && phase != "incomplete")) return;
+      // The sink may call back into the core: the report is not sent under the pass mutex.
+      if (!vault_ops::status(root).value("passActive").toBool()) inactiveAtReport = true;
+      std::lock_guard lock(mutex); ends << phase; numbers << payload[QLatin1String("report")].toInt(); changed.notify_all();
+    });
+    const auto unlocked = vault::keysFor(root);
+    FileAccess hook(unlocked->filesystem); std::atomic<bool> arrived = false; std::atomic<int> arrival = -1;
+    hook.setHook([&](const QString &phase, const QString &, const QString &) {
+      if (phase != "before_private_publication" || arrived.exchange(true)) return;
+      image(album, "late.png", qRgb(65, 43, 21));
+      arrival = vault_ops::encrypt(root).value_or(-1);
+    });
+    const int first = vault_ops::encrypt(root).value_or(-1);
+    QVERIFY(first >= 0);
+    { std::unique_lock lock(mutex); QVERIFY(changed.wait_for(lock, std::chrono::seconds(60), [&] { return !ends.isEmpty(); })); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    hook.setHook({}); host::setEventSink({});
+    QVERIFY(arrived.load()); QCOMPARE(arrival.load(), first); QVERIFY(!inactiveAtReport.load());
+    QCOMPARE(ends, QStringList{"encrypted"}); QCOMPARE(numbers.size(), 1); QVERIFY(numbers.first() > arrival.load());
+    for (const auto &entry : readDir(album))
+      if (entry.isFile && constants::isMedia(entry.name)) QVERIFY2(constants::isEncryptedName(entry.name), qPrintable(entry.name));
+    QCOMPARE(vault::VaultFile::load(root)->state, QString("encrypted"));
+    vault::lock(root);
+  }
+
+  // The plain library's catalog and duplicate index name its files. They go when a pass starts, so one that ends
+  // incomplete does not leave them behind.
+  void plainIndexesGoEvenWhenAPassEndsIncomplete() {
+    QTemporaryDir fixture; const QString root = real(fixture), album = path::join(root, "Album"); createDir(album);
+    image(album, "private-name.png", qRgb(3, 6, 9));
+    const QString catalogDir = path::join(root, catalog::kDirectory); createDir(catalogDir);
+    const QString index = write(catalogDir, "index.sqlite", "private-name.png"), wal = write(catalogDir, "index.sqlite-wal", "private-name.png");
+    createDir(metadata::metaDir(album));
+    const QString duplicates = write(metadata::metaDir(album), "duplicates.sqlite", "private-name.png");
+    vault::VaultFile file; file.id = "security-plain-indexes"; file.salt = vault::randomBytes(32); file.state = "encrypting"; file.save(root);
+    vault::Keys keys; keys.id = file.id; keys.master = vault::Secret(vault::randomBytes(32)); keys.rows = vault::derive(keys.master, "rows"); keys.names = vault::derive(keys.master, "names"); vault::unlock(root, keys);
+    FileAccess hook(vault::keysFor(root)->filesystem);
+    hook.setHook([&](const QString &phase, const QString &, const QString &target) {
+      if (phase == "before_private_publication" && constants::isEncryptedName(path::fileName(target))) throw Checkpoint("Synthetic encryption failure");
+    });
+    { ProgressWatch progress; vault_ops::encrypt(root); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("incomplete")); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    hook.setHook({});
+    QVERIFY(!entryExists(index)); QVERIFY(!entryExists(wal)); QVERIFY(!entryExists(duplicates));
+    // The interrupted file waits in its claim; the next pass finishes it.
+    { ProgressWatch progress; vault_ops::encrypt(root); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("encrypted")); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    QVERIFY(leaks(root, "private-name").isEmpty());
+    vault::lock(root);
+  }
+
+  // Previews, rows and ignored pairs of files deleted outside the app keep their plain names and pictures; a pass that
+  // seals every original removes them.
+  void plainLeftoversOfMissingFilesGoWhenAPassSeals() {
+    QTemporaryDir fixture; const QString root = real(fixture), album = path::join(root, "Album"); createDir(album);
+    image(album, "kept.png", qRgb(9, 8, 7));
+    const QString thumbs = path::join(album, thumb::kThumbDir); createDir(thumbs);
+    const QString preview = write(thumbs, "deleted-outside.png.webp", "plain preview"), legacyLock = write(thumbs, "deleted-outside.png.webp.lock", "");
+    metadata::updateFileMeta(album, "deleted-outside.png", [](FileMetaEntry &entry) { entry.favorite = true; });
+    album_db::ignorePairs(metadata::albumMetaPath(album), {"deleted-outside.png", "also-gone.png"});
+    vault::VaultFile file; file.id = "security-plain-leftovers"; file.salt = vault::randomBytes(32); file.state = "encrypting"; file.save(root);
+    vault::Keys keys; keys.id = file.id; keys.master = vault::Secret(vault::randomBytes(32)); keys.rows = vault::derive(keys.master, "rows"); keys.names = vault::derive(keys.master, "names"); vault::unlock(root, keys);
+    { ProgressWatch progress; vault_ops::encrypt(root); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("encrypted")); QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error)); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    QVERIFY(!entryExists(preview)); QVERIFY(!entryExists(legacyLock));
+    for (const auto &entry : readDir(thumbs))
+      if (entry.isFile && !entry.name.startsWith(".room237-")) QVERIFY2(vault::isEncryptedFile(path::join(thumbs, entry.name)), qPrintable(entry.name));
+    const QStringList names = album_db::recordedNames(metadata::albumMetaPath(album));
+    QVERIFY(!names.isEmpty());
+    for (const QString &name : names) QVERIFY2(constants::isEncryptedName(name), qPrintable(name));
+    vault::lock(root);
+  }
+
+  // A favorite set while the file is sealed (or otherwise goes) fails instead of writing a row under the old name.
+  void favoriteOfAFileGoneUnderTheLeaseFails() {
+    QTemporaryDir fixture; const QString album = real(fixture);
+    const QString photo = image(album, "photo.png", qRgb(4, 5, 6));
+    metadata::getFileMetadataCached(photo);
+    std::atomic<bool> threw = false;
+    std::thread favorite;
+    bool removed = false;
+    {
+      // The favorite passes its first check and waits for the lease the test holds while the file goes.
+      auto guard = metadata::lockMetadataForWrite({album});
+      favorite = std::thread([&] {
+        try { metadata::setMediaFavorite(photo, true); } catch (const Error &) { threw = true; }
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      removed = QFile::remove(photo);
+    }
+    favorite.join();
+    QVERIFY(removed); QVERIFY(threw.load());
+    const auto row = album_db::readFile(metadata::albumMetaPath(album), "photo.png");
+    QVERIFY(!row || !row->favorite);
+  }
+
+  // A file another program is still writing is sealed once it has settled, whole, and the pass is not incomplete.
+  void aFileStillBeingWrittenIsSealedOnceSettled() {
+    QTemporaryDir fixture; const QString base = real(fixture), root = path::join(base, "vault"), album = path::join(root, "Album");
+    createDir(root); createDir(album);
+    const QByteArray bytes = readAll(image(base, "source.png", qRgb(70, 80, 90)));
+    const qsizetype quarter = bytes.size() / 4;
+    const QString growing = write(album, "growing.png", bytes.left(quarter));
+    vault::VaultFile file; file.id = "security-settling"; file.salt = vault::randomBytes(32); file.state = "encrypting"; file.save(root);
+    vault::Keys keys; keys.id = file.id; keys.master = vault::Secret(vault::randomBytes(32)); keys.rows = vault::derive(keys.master, "rows"); keys.names = vault::derive(keys.master, "names"); vault::unlock(root, keys);
+    std::thread writer([&] {
+      for (int part = 1; part < 4; ++part) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        QFile out(growing);
+        if (!out.open(QIODevice::Append)) return;
+        out.write(part == 3 ? bytes.mid(quarter * 3) : bytes.mid(quarter * part, quarter));
+      }
+    });
+    QString end, error;
+    { ProgressWatch progress; vault_ops::encrypt(root); end = progress.wait({"encrypted", "incomplete"}); error = progress.error; }
+    writer.join();
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    QCOMPARE(end, QString("encrypted")); QVERIFY2(error.isEmpty(), qPrintable(error));
+    QVERIFY(!entryExists(growing));
+    QString sealed;
+    for (const auto &entry : readDir(album)) if (entry.isFile && constants::isEncryptedName(entry.name)) sealed = path::join(album, entry.name);
+    QVERIFY(!sealed.isEmpty());
+    QCOMPARE(vault::decryptAll(*vault::keysFor(root), sealed, 1 << 20), bytes);
+    vault::lock(root);
+  }
+
+  // Imports stage copies under a known prefix; one a crash left in an encrypted album is removed by the next pass.
+  void abandonedImportCopiesGoWhenAPassRuns() {
+    QTemporaryDir fixture; const QString root = real(fixture), album = path::join(root, "Album"); createDir(album);
+    const QByteArray bytes = readAll(image(album, "kept.png", qRgb(1, 2, 3)));
+    const auto imported = album::addMediaFiles(album, {album::IncomingFile{"imported.png", std::nullopt, bytes}});
+    QCOMPARE(imported.added.size(), size_t(1)); QVERIFY(imported.failed.empty());
+    for (const auto &entry : readDir(album)) QVERIFY2(!entry.name.startsWith(album::kImportPrefix), qPrintable(entry.name));
+    const QString staged = write(album, album::kImportPrefix + "abc123", bytes);
+    const QString stagedDir = path::join(album, album::kImportPrefix + "def456"); createDir(stagedDir); write(stagedDir, "data", bytes);
+    vault::VaultFile file; file.id = "security-abandoned-imports"; file.salt = vault::randomBytes(32); file.state = "encrypting"; file.save(root);
+    vault::Keys keys; keys.id = file.id; keys.master = vault::Secret(vault::randomBytes(32)); keys.rows = vault::derive(keys.master, "rows"); keys.names = vault::derive(keys.master, "names"); vault::unlock(root, keys);
+    { ProgressWatch progress; vault_ops::encrypt(root); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("encrypted")); QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error)); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    QVERIFY(!entryExists(staged)); QVERIFY(!entryExists(stagedDir));
+    vault::lock(root);
+  }
+
+  // An unlock while a pass with a deferred lock drops its keys waits for the drop: the new keys stay.
+  void unlockRightAfterADeferredLockKeepsTheKeys() {
+    QTemporaryDir fixture; const QString root = real(fixture);
+    image(root, "p0.png", qRgb(10, 3, 7));
+    { ProgressWatch progress; vault_ops::setup(root, "long password", {"test"}, {}, {}, {}); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("encrypted")); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    image(root, "p1.png", qRgb(20, 3, 7));
+    std::atomic<bool> locked = false, resumed = false, failed = false;
+    FileAccess access(vault::keysFor(root)->filesystem);
+    access.setHook([&](const QString &phase, const QString &, const QString &) {
+      if (phase == "before_source_open" && !locked.exchange(true)) vault_ops::lock(root);
+    });
+    std::mutex mutex; std::thread unlocker; std::atomic<bool> spawned = false;
+    host::setEventSink([&](const QString &name, const QJsonValue &payload) {
+      if (name != QLatin1String("vault-progress") || payload[QLatin1String("phase")].toString() != "encrypted") return;
+      // The pass the unlock starts reports "encrypted" too: one unlock only.
+      if (spawned.exchange(true)) return;
+      std::lock_guard lock(mutex);
+      unlocker = std::thread([&] {
+        try { vault_ops::resume(root, "test", {}, {}); resumed = true; } catch (const std::exception &) { failed = true; }
+      });
+    });
+    vault_ops::encrypt(root);
+    QTRY_VERIFY_WITH_TIMEOUT(resumed.load() || failed.load(), 60000);
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 10000);
+    host::setEventSink({});
+    { std::lock_guard lock(mutex); unlocker.join(); }
+    access.setHook({});
+    QVERIFY(locked.load()); QVERIFY(!failed.load());
+    QVERIFY(vault::keysFor(root)); QVERIFY(!vault_ops::status(root).value("locked").toBool());
+    vault_ops::lock(root);
+  }
+
+  // Decryption requested while an encryption pass is still running survives a deferred lock that follows it,
+  // while a new decryption requested after the lock is refused.
+  void deferredLockRunsQueuedDecryption() {
+    QTemporaryDir fixture; const QString root = real(fixture);
+    image(root, "p0.png", qRgb(10, 3, 7));
+    { ProgressWatch progress; vault_ops::setup(root, "long password", {"test"}, {}, {}, {}); QCOMPARE(progress.wait({"encrypted", "incomplete"}), QString("encrypted")); }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    image(root, "p1.png", qRgb(20, 3, 7));
+    std::atomic<bool> queued = false, rejectedAfterLock = false;
+    FileAccess access(vault::keysFor(root)->filesystem);
+    access.setHook([&](const QString &phase, const QString &, const QString &) {
+      if (phase == "before_source_open" && !queued.exchange(true)) {
+        vault_ops::decrypt(root);
+        vault_ops::lock(root);
+        try { vault_ops::decrypt(root); } catch (const Error &) { rejectedAfterLock = true; }
+      }
+    });
+    ProgressWatch progress;
+    vault_ops::encrypt(root);
+    QCOMPARE(progress.wait({"decrypted", "incomplete"}), QString("decrypted"));
+    QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error));
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 10000);
+    access.setHook({});
+    QVERIFY(queued.load());
+    QVERIFY(rejectedAfterLock.load());
+    QVERIFY(!vault_ops::status(root).value("vault").toBool());
+    QVERIFY(!vault::keysFor(root));
+    QVERIFY(isFile(path::join(root, "p0.png")));
+    QVERIFY(isFile(path::join(root, "p1.png")));
+  }
+
   void deletionClaimsPreserveVictimsAtEveryDestructiveBoundary_data() {
     QTest::addColumn<QString>("phase");
     for (const char *phase : {"before_delete_claim", "before_staged_claim", "before_staged_unlink", "before_delete_rollback"}) QTest::newRow(phase) << QString::fromLatin1(phase);
@@ -2070,6 +2287,8 @@ private Q_SLOTS:
     QVERIFY(vault::parseRecoveryKey(recovery));
     QCOMPARE(progress.wait({QStringLiteral("encrypted"), QStringLiteral("incomplete")}), QStringLiteral("encrypted"));
     QVERIFY2(progress.error.isEmpty(), qPrintable(progress.error));
+    // The report goes out just before the pass lets go of the root; a lock before that waits for it.
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
 
     // Names, pixels and sealed rows: nothing of the originals is on disk.
     { const QStringList found = leaks(root, "secret"); QVERIFY2(found.isEmpty(), qPrintable(found.join(u", "))); }
@@ -2275,6 +2494,9 @@ private Q_SLOTS:
   }
 
   void preloadReportsFiniteCandidateTotals() {
+    // Earlier tests can leave preview workers reporting totals for their roots. Drain them before installing the
+    // sink, so this assertion observes only the batch whose complete candidate count it checks.
+    preload::shutdown();
     QTemporaryDir fixture;
     const QString root = real(fixture);
     const QString first = path::join(root, QStringLiteral("One"));

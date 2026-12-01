@@ -759,13 +759,17 @@ static ProbeResult probeWithSettings(const QString &path, bool isVideo, const Ad
   if (!isVideo && native_image::metadataEnabled())
     if (const auto size = native_image::dimensions(path)) return {std::nullopt, size->first, size->second};
   DecodePermit permit;
-  QStringList args = ffmpegTuning(isVideo);
+  // Probing one frame for stream tags and dimensions needs no hardware decoder; hardware session setup is
+  // slower than software decode here and can stall or fail on virtualized hosts.
+  QStringList args = ffmpegTuning(false, settings.ffmpeg);
   // One frame is enough for dimensions and stream tags; do not decode an entire video.
   args << QStringLiteral("-hide_banner") << QStringLiteral("-i") << decoderPath(path) << QStringLiteral("-frames:v") << QStringLiteral("1") << QStringLiteral("-an") << QStringLiteral("-f") << QStringLiteral("null") << QStringLiteral("-");
   const quint64 timeout = settings.metadata.ffmpegProbeTimeoutSecs.value_or(settings.ffmpeg.timeoutSecs);
-  const ProcessResult output = runChecked(ffmpegPath(), args, int(timeout * 1000));
+  const ProcessResult output = runProcess(ffmpegPath(), args, int(timeout * 1000));
+  if (!output.success && output.stderrBytes.indexOf("Video:") < 0) fail(QString::fromUtf8(output.stderrBytes));
   const bool turned = !isVideo && probe::exifTurnsPicture(path);
   ProbeResult result = parseProbeOutput(QString::fromUtf8(output.stderrBytes), settings.metadata.parseCreationTime);
+  if (!output.success && (!result.width || !result.height)) fail(QString::fromUtf8(output.stderrBytes));
   if (turned) std::swap(result.width, result.height);
   return result;
 }
@@ -778,12 +782,13 @@ static ProbeResult probeEncrypted(QIODevice &plain, const QString &ext, bool isV
   }
   DecodePermit permit;
   plain.seek(0);
-  QStringList args = ffmpegTuning(isVideo);
+  QStringList args = ffmpegTuning(false, settings.ffmpeg);
   args << QStringLiteral("-hide_banner") << QStringLiteral("-i") << QStringLiteral("pipe:0") << QStringLiteral("-frames:v") << QStringLiteral("1") << QStringLiteral("-an") << QStringLiteral("-f") << QStringLiteral("null") << QStringLiteral("-");
   const quint64 timeout = settings.metadata.ffmpegProbeTimeoutSecs.value_or(settings.ffmpeg.timeoutSecs);
   const ProcessResult output = runWithInput(ffmpegPath(), args, plain, int(timeout * 1000) * 4, 0);  // null muxer: no binary stdout.
   if (!output.success && output.stderrBytes.indexOf("Video:") < 0) fail(QStringLiteral("Cannot read metadata: %1").arg(QString::fromUtf8(output.stderrBytes)));
   ProbeResult result = parseProbeOutput(QString::fromUtf8(output.stderrBytes), settings.metadata.parseCreationTime);
+  if (!output.success && (!result.width || !result.height)) fail(QStringLiteral("Cannot read metadata: %1").arg(QString::fromUtf8(output.stderrBytes)));
   if (!isVideo && (ext == QLatin1String("jpg") || ext == QLatin1String("jpeg") || ext == QLatin1String("tif") || ext == QLatin1String("tiff"))) {
     plain.seek(0);
     if (const auto exif = probe::readExif(plain); exif && exif->orientation && *exif->orientation >= 5) std::swap(result.width, result.height);
@@ -1419,6 +1424,9 @@ DetachedMediaEntry setMediaFavorite(const QString &path, bool favorite) {
   const QString meta = getFileMetadataCached(path);
   const QString dir = dirOf(path), name = nameOf(path);
   updateFileMeta(dir, name, [&](FileMetaEntry &entry) {
+    // Checked again under the album's lease: an encryption pass may have sealed the file meanwhile, and a row under
+    // its old name would be an orphan that keeps the name in the clear and loses the favorite.
+    if (!entryExists(path)) fail(QStringLiteral("Media changed; refresh and try again"));
     entry.favorite = favorite;
     if (!entry.meta || !validPackedMeta(*entry.meta)) entry.meta = meta;
   });

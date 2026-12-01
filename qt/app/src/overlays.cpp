@@ -197,10 +197,11 @@ PreloadOverlay::PreloadOverlay(QWidget *parent) : QWidget(parent) {
   showDelay_.setSingleShot(true);
   showDelay_.setInterval(500);
   connect(&showDelay_, &QTimer::timeout, this, [this] {
-    // Indexing with only a small backlog finishes quietly behind the gallery; vault encryption/decryption that lasts
-    // past the 500ms grace period always shows the blocking progress screen regardless of file count (e.g. large videos).
-    if (!vault_ && remaining() < kScreenMinimumWork) {
-      if (preloading_) showDelay_.start(250);
+    // Indexing or sealing added files with only a small backlog finishes quietly behind the gallery. Encryption or
+    // its removal started by the user that lasts past the 500ms grace period always shows the blocking progress
+    // screen regardless of file count (e.g. large videos).
+    if ((!vault_ || vaultQuiet_) && remaining() < kScreenMinimumWork) {
+      if (preloading_ || vault_) showDelay_.start(250);
       return;
     }
     if (!preloading_ && !vault_) return;
@@ -284,8 +285,9 @@ void PreloadOverlay::finish() {
   disappear();
   place();
 }
-void PreloadOverlay::setVault(const QString &title, int done, int total) {
+void PreloadOverlay::setVault(const QString &title, int done, int total, bool quiet) {
   vault_ = true;
+  vaultQuiet_ = quiet;
   vaultTitle_ = title;
   vaultDone_ = done;
   vaultTotal_ = total;

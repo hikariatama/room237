@@ -1363,7 +1363,8 @@ void GalleryView::startDrag(int index) {
     }
     if (!flyers.isEmpty()) new DragFlyers(host, std::move(flyers));
   }
-  const Qt::DropAction action = drag->exec(Qt::CopyAction | Qt::MoveAction, Qt::MoveAction);
+  // Files of an encrypted root leave only as copies: a move would take the original out of the room.
+  const Qt::DropAction action = exportGate_ ? drag->exec(Qt::CopyAction, Qt::CopyAction) : drag->exec(Qt::CopyAction | Qt::MoveAction, Qt::MoveAction);
   emit dragFinished();
   if (withheld && action == Qt::IgnoreAction && !window()->frameGeometry().contains(QCursor::pos())) emit exportWithheld();
   if (transient && selected_.size() == 1 && selected_.contains(index)) {

@@ -44,7 +44,8 @@ private:
 class HardeningSetup : public Popover {
   Q_OBJECT
 public:
-  HardeningSetup(QWidget *host, CoreClient *core, const QString &root, bool offerDecoy, std::function<void()> started);
+  // `started` gets the number the end of the encryption pass is reported after (see vault_ops::encrypt), -1 if unknown.
+  HardeningSetup(QWidget *host, CoreClient *core, const QString &root, bool offerDecoy, std::function<void(int)> started);
 #ifdef ROOM237_QA
   void qaSubmit(const QString &password, const QString &repeat, const QString &decoy, const QStringList &kinds);
   QString qaRecoveryKey() const { return pages_->currentWidget() == keyPage_ ? recoveryKey_ : QString(); }
@@ -78,7 +79,7 @@ private:
   IconButton *reveal_;
   int groupA_ = 0, groupB_ = 0;
   bool keyShown_ = false, fidoPin_ = false;
-  std::function<void()> started_;
+  std::function<void(int)> started_;
 };
 
 // Shown once per root and run when hardening is on and the open root is not encrypted.
@@ -97,7 +98,7 @@ private:
 class RemoveEncryption : public Popover {
   Q_OBJECT
 public:
-  RemoveEncryption(QWidget *host, CoreClient *core, const QString &root, std::function<void()> started);
+  RemoveEncryption(QWidget *host, CoreClient *core, const QString &root, std::function<void(int)> started);
 };
 
 // A second factor for this device, with the recovery key and the password (after new fingerprints or on another

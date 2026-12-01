@@ -78,8 +78,9 @@ public:
   explicit PreloadOverlay(QWidget *parent);
   void setStages(int thumbsDone, int thumbsTotal, int metaDone, int metaTotal);
   void finish();
-  // Encryption or its removal: one step of files.
-  void setVault(const QString &title, int done, int total);
+  // Encryption or its removal: one step of files. A quiet pass (files being added are sealed) takes the screen only
+  // when enough of them are left; the others block the room however small they are.
+  void setVault(const QString &title, int done, int total, bool quiet = false);
   void finishVault();
   bool isActive() const { return preloading_ || vault_; }
   void setWorkers(int thumbnails, int metadata, int encryption);
@@ -112,7 +113,7 @@ private:
   void place();
   void paintStep(QPainter &p, int y, const QString &name, int done, int total, bool last);
   int thumbsDone_ = 0, thumbsTotal_ = 0, metaDone_ = 0, metaTotal_ = 0, vaultDone_ = 0, vaultTotal_ = 0;
-  bool preloading_ = false, vault_ = false;
+  bool preloading_ = false, vault_ = false, vaultQuiet_ = false;
   QString vaultTitle_;
   int remaining() const;
   QTimer showDelay_, idle_, frostTimer_;

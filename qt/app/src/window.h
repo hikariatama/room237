@@ -76,6 +76,9 @@ public:
   bool hardeningEnabled() const { return hardening_; }
   // The open root is encrypted and unlocked: screenshots are blocked and files leave only decrypted, on request.
   bool inProtectedRoot() const { return !vaultRoot_.isEmpty() && !displayDecoy_; }
+  // Locking returns to an unlock screen instead of showing the lock screen: an encrypted root, or the decoy gallery
+  // opened with the decoy password from one.
+  bool vaultLockable() const { return inProtectedRoot() || (displayDecoy_ && !decoyVault_.isEmpty()); }
   VaultUnlock *vaultScreen() { return vaultScreen_; }
   PreloadOverlay *processingScreen() { return preload_; }
   void setFavorite(const MediaItem &item, bool favorite, std::function<void(QString)> done = {});
@@ -137,7 +140,7 @@ private:
   void onSettings(const QJsonObject &settings);
   void enterGallery();
   void showStartScreens();
-  void showMissingRoot(const QString &root);
+  void showMissingRoot(const QString root);
   void updateDirectoryTexts();
   void updatePrivacySurface();
   QJsonObject vaultStatus(const QString &root) const;
@@ -152,6 +155,27 @@ private:
   void onVaultProgress(const QJsonObject &progress);
   // The open root is left or locked: its pass reports no more, so its screen and toasts stop waiting for it.
   void dropVaultPass();
+  // A toast that waits for the pass sealing added files: its final kind and text, and the report number after which
+  // the files are sealed.
+  struct SealToast {
+    int id;
+    ToastHost::Kind kind;
+    QString text;
+    int after;
+  };
+  // The toast of an import into the open encrypted root: busy until the pass sealing its files reports.
+  void awaitSeal(int toast, int added, ToastHost::Kind kind, const QString &text, int after);
+  void settleSeal(const SealToast &seal, const QString &phase);
+  // The toast of encrypting or decrypting the whole root, settled by the first report numbered after `after`.
+  void showVaultToast(const QString &text, int after);
+  void settleVaultToast(const QString &phase, const QString &error);
+  // Closes the open library: locks an encrypted root, drops its previews and copies, stops an import.
+  void closeRoom();
+  bool setupOpen() const;
+  void updateToastPrivacy();
+  // While a pass converts the files of the open root, moves and deletions wait: a toast says so and `done` gets
+  // kVaultBusy. False when nothing runs.
+  bool refuseDuringVaultPass(const std::function<void(QString)> &done);
   // The inactivity lock, deferred while files of the open root are being encrypted or decrypted.
   void lockWhenIdle();
   void setProcessing(bool processing);
@@ -172,7 +196,7 @@ private:
   int viewerStep_ = 1;
   // The window as it looks under the viewer, for the close animation.
   QPixmap grabBehindViewer();
-  void selectedOrItem(int index, std::function<void(QVector<MediaItem>)> done);
+  void selectedOrItem(const MediaItem &item, bool useSelection, std::function<void(QVector<MediaItem>)> done);
   bool galleryKeysAllowed() const;
   void showToast(int kind, const QString &text);
   void resolveNeighbors();
@@ -209,12 +233,20 @@ private:
   std::array<int, 3> preloadWorkers_{4, 4, 4};  // Preview, metadata and encryption threads.
   QList<QPointer<QAction>> disabledActions_;
   QString vaultRoot_;  // The open root when it is encrypted and unlocked.
+  QString decoyVault_;  // The encrypted root whose unlock screen opened the decoy gallery now shown.
   QSet<QString> offeredRoots_;
   QTimer vaultRefresh_;
   bool vaultPass_ = false;  // Files of the open root are being encrypted or decrypted.
   int vaultToast_ = 0;      // The toast of encrypting or decrypting the whole root, until the pass ends.
   // Toasts of imports into the open encrypted root that wait for the pass encrypting their files: id and final text.
-  QList<std::pair<int, QString>> sealToasts_;
+  QList<SealToast> sealToasts_;
+  int vaultToastAfter_ = -1;
+  // The last report of a pass of the open root: its number, phase and error (vault_ops::encrypt).
+  int vaultReport_ = 0;
+  QString vaultPhase_, vaultError_;
+  QString vaultPhaseRunning_;  // "encrypting" or "decrypting" while vaultPass_.
+  // Grows when the open library closes, locks or changes: work started for the old one stops.
+  quint64 rootEpoch_ = 0;
   bool hardening_ = false, exportAllowed_ = false;
   PreloadOverlay *preload_;
   QLabel *dragHint_;

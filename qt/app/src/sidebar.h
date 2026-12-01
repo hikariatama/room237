@@ -15,7 +15,13 @@ public:
   explicit AlbumTree(QWidget *parent = nullptr);
   ~AlbumTree() override;
   void setAlbums(const QVector<AlbumInfo> &albums, int favorites);
-  void dropIcons() { icons_.clear(); }  // Album covers of a root that was just locked.
+  // Album covers of a root that was just locked; covers still being decoded are dropped when they arrive.
+  void dropIcons() {
+    iconPool_.clear();
+    icons_.clear();
+    iconsLoading_.clear();
+    iconEpoch_++;
+  }
   void setActive(const QString &id);
   QString active() const { return active_; }
   QRect rectFor(const QString &albumId) const;
@@ -85,6 +91,7 @@ private:
   QTimer hoverExpand_;
   QHash<QString, QImage> icons_;
   QSet<QString> iconsLoading_;
+  quint64 iconEpoch_ = 0;
   QThreadPool iconPool_;
   // Rows that were not there before grow in (6.x: height and opacity over 150 ms) and push the rows below down.
   QSet<QString> knownIds_, appearingIds_;

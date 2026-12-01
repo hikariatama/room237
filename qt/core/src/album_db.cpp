@@ -242,6 +242,14 @@ void remove(const QString &path, const QStringList &names) {
   tx.commit();
 }
 
+QStringList recordedNames(const QString &path) {
+  db::Connection conn = connect(path, false);
+  db::Statement stmt = conn.prepare(QStringLiteral("SELECT name FROM files UNION SELECT a FROM ignored_pairs UNION SELECT b FROM ignored_pairs"));
+  QStringList names;
+  while (stmt.step()) names << stmt.text(0);
+  return names;
+}
+
 void ignorePairs(const QString &path, const QStringList &names) {
   db::Connection conn = connect(path, true);
   db::Transaction tx(conn);

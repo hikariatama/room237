@@ -84,8 +84,19 @@ if(CMAKE_RC_COMPILER)
 endif()
 include(ProcessorCount)
 ProcessorCount(_jobs)
-if(_jobs EQUAL 0)
-  set(_jobs 4)
+if(DEFINED ENV{ROOM237_BUILD_JOBS} AND "$ENV{ROOM237_BUILD_JOBS}" MATCHES "^[1-9][0-9]*$")
+  set(_jobs "$ENV{ROOM237_BUILD_JOBS}")
+elseif(DEFINED ENV{CMAKE_BUILD_PARALLEL_LEVEL} AND "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}" MATCHES "^[1-9][0-9]*$")
+  set(_jobs "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}")
+elseif(_jobs EQUAL 0)
+  set(_jobs 2)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  math(EXPR _jobs "${_jobs} / 2")
+  if(_jobs LESS 1)
+    set(_jobs 1)
+  elseif(_jobs GREATER 3)
+    set(_jobs 3)
+  endif()
 endif()
 # OpenSSL compiles its directories into libcrypto. A neutral prefix keeps the build path out of the binary; the files are
 # installed under a staging directory and copied into the shared prefix. Configuration files are never loaded on their own.
@@ -111,6 +122,7 @@ ExternalProject_Add(room237_libcbor
   BINARY_DIR "${_fido_prefix}-build/libcbor"
   LIST_SEPARATOR |
   CMAKE_ARGS ${_fido_common} -DWITH_TESTS=OFF -DWITH_EXAMPLES=OFF -DSANITIZE=OFF -DCBOR_PRETTY_PRINTER=OFF
+  BUILD_COMMAND "${CMAKE_COMMAND}" --build <BINARY_DIR> --parallel ${_jobs}
   BUILD_BYPRODUCTS "${_cbor_lib}"
   UPDATE_COMMAND "" PATCH_COMMAND "")
 
@@ -145,7 +157,7 @@ ExternalProject_Add(room237_libfido2
   CONFIGURE_COMMAND ${_pkg_env} "${CMAKE_COMMAND}" -S <SOURCE_DIR> -B <BINARY_DIR> ${_fido_common}
     -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_MANPAGES=OFF -DBUILD_TOOLS=OFF -DBUILD_STATIC_LIBS=ON
     "-DCMAKE_C_FLAGS=${_fido2_cflags}" ${_fido2_extra} -DNFC_LINUX=OFF -DUSE_PCSC=OFF -DUSE_HIDAPI=OFF -DUSE_WINHELLO=ON "-DPKG_CONFIG_EXECUTABLE=${ROOM237_PKG_CONFIG}"
-  BUILD_COMMAND "${CMAKE_COMMAND}" --build <BINARY_DIR>
+  BUILD_COMMAND "${CMAKE_COMMAND}" --build <BINARY_DIR> --parallel ${_jobs}
   INSTALL_COMMAND "${CMAKE_COMMAND}" --install <BINARY_DIR>
   BUILD_BYPRODUCTS "${_fido2_lib}"
   UPDATE_COMMAND "" PATCH_COMMAND "")

@@ -40,10 +40,26 @@ if [[ $TARGET != windows ]]; then
   if [[ $TARGET == linux ]]; then ffmpeg_bin=$ROOT/deps/linux-deps/ffmpeg-linux-x86_64; else ffmpeg_bin=$ROOT/deps/ffmpeg/ffmpeg-$TARGET; fi
   ffmpeg_dir=$ROOT/cache/core-test-bin
   mkdir -p "$ffmpeg_dir"; ln -sf "$ffmpeg_bin" "$ffmpeg_dir/ffmpeg"
-  { cmake -S "$ROOT/work/source/qt/core" -B "$ROOT/cache/core-tests" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$qt_prefix" \
-      -DROOM237_CORE_TESTS=ON -DROOM237_CORE_SOURCES="$ROOM237_CORE_SOURCES" &&
-    cmake --build "$ROOT/cache/core-tests" -j "${ROOM237_BUILD_JOBS:-6}" &&
-    PATH="$ffmpeg_dir:$PATH" QT_QPA_PLATFORM=offscreen "$ROOT/cache/core-tests/room237_core_tests"; } > "$ROOT/core-test.log" 2>&1 || status=1
+  if [[ $TARGET == linux ]]; then
+    default_jobs=$(( ($(nproc 2>/dev/null || echo 2)) / 2 ))
+    (( default_jobs < 1 )) && default_jobs=1
+    (( default_jobs > 3 )) && default_jobs=3
+    core_jobs=${ROOM237_BUILD_JOBS:-$default_jobs}
+    core_load=${ROOM237_BUILD_LOAD:-$core_jobs}
+    { (ionice -c 3 -p $$ 2>/dev/null || true) &&
+      cmake -S "$ROOT/work/source/qt/core" -B "$ROOT/cache/core-tests" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$qt_prefix" \
+        -DROOM237_CORE_TESTS=ON -DROOM237_CORE_SOURCES="$ROOM237_CORE_SOURCES" \
+        -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG --param ggc-min-expand=20 --param ggc-min-heapsize=65536" \
+        -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG --param ggc-min-expand=20 --param ggc-min-heapsize=65536" \
+        -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-keep-memory -Wl,--reduce-memory-overheads" &&
+      nice -n 15 cmake --build "$ROOT/cache/core-tests" -j "$core_jobs" -- -l "$core_load" &&
+      PATH="$ffmpeg_dir:$PATH" QT_QPA_PLATFORM=offscreen "$ROOT/cache/core-tests/room237_core_tests"; } > "$ROOT/core-test.log" 2>&1 || status=1
+  else
+    { cmake -S "$ROOT/work/source/qt/core" -B "$ROOT/cache/core-tests" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$qt_prefix" \
+        -DROOM237_CORE_TESTS=ON -DROOM237_CORE_SOURCES="$ROOM237_CORE_SOURCES" &&
+      cmake --build "$ROOT/cache/core-tests" -j "${ROOM237_BUILD_JOBS:-6}" &&
+      PATH="$ffmpeg_dir:$PATH" QT_QPA_PLATFORM=offscreen "$ROOT/cache/core-tests/room237_core_tests"; } > "$ROOT/core-test.log" 2>&1 || status=1
+  fi
   tail -3 "$ROOT/core-test.log"
   if [[ -n $FIXTURES ]]; then
     if [[ $platform == macos ]]; then

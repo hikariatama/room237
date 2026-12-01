@@ -7,6 +7,10 @@
 
 namespace core::album {
 
+// Imports stage each copy in the album under this prefix while they hold its maintenance lease. Recovery of an
+// encrypted root removes one left by a crash: it is a copy in the clear.
+inline const QString kImportPrefix = QStringLiteral(".room237-import-");
+
 bool isAlbumDir(const QString &path);
 QStringList walkAlbumPaths(const QString &root);
 

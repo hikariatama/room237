@@ -75,7 +75,8 @@ def main():
     parser.add_argument('--cache-root', type=Path, help='optional owned build cache; do not share with a concurrent build')
     parser.add_argument('--deps-record', type=Path, action='append', default=[], help='deps-installed.json from ci/fetch_deps.py, copied into toolchain.json')
     parser.add_argument('--min-free-gib', type=float, default=float(os.environ.get('ROOM237_MIN_FREE_GIB', 15)), help='stop when free disk space falls below this (default 15)')
-    parser.add_argument('--jobs', type=int, default=int(os.environ.get('ROOM237_BUILD_JOBS', 6)))
+    default_jobs = max(1, min(3, (os.cpu_count() or 2) // 2)) if platform.system() == 'Linux' else 6
+    parser.add_argument('--jobs', type=int, default=int(os.environ.get('ROOM237_BUILD_JOBS', default_jobs)))
     parser.add_argument('--qa', action='store_true', help='also build test variants with the QA driver under n/qa and n1/qa (macOS, Linux); they are never shipped')
     parser.add_argument('--share-identical-with', type=Path, help='accepted release work: byte-identical outputs at the same path share blocks with it (APFS clone)')
     args = parser.parse_args()

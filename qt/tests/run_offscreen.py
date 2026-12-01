@@ -24,7 +24,7 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 SUITES = ['core-package', 'qa-helpers', 'root-fence', 'isolation', 'external-album', 'listing-order', 'formats', 'functional',
-          'near-duplicates', 'duplicate-positive', 'album-create-scope', 'fonts', 'migration', 'hardening', 'formats-encrypted', 'processing', 'update']
+          'near-duplicates', 'duplicate-positive', 'album-create-scope', 'fonts', 'migration', 'hardening', 'formats-encrypted', 'processing', 'vault-flows', 'update']
 
 
 def clone(source, target):
@@ -200,6 +200,7 @@ def main():
                 'fonts': [py, TESTS / 'test_fonts.py', binary, w],
                 'hardening': [py, TESTS / 'test_hardening.py', binary, w],
                 'processing': [py, TESTS / 'test_processing.py', binary, w],
+                'vault-flows': [py, TESTS / 'test_vault_flows.py', binary, w],
                 'formats-encrypted': [py, TESTS / 'test_formats.py', binary, fixture, expected, w, '--encrypted'],
             }[name]
             if name in ('formats', 'formats-encrypted') and a.platform == 'linux':

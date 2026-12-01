@@ -50,6 +50,14 @@
 #include "secure_media.h"
 #include "vault_ops.h"
 static const QStringList kMediaExtensions = {QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("png"), QStringLiteral("webp"), QStringLiteral("avif"), QStringLiteral("gif"), QStringLiteral("bmp"), QStringLiteral("heic"), QStringLiteral("heif"), QStringLiteral("tif"), QStringLiteral("tiff"), QStringLiteral("mp4"), QStringLiteral("mov"), QStringLiteral("mkv"), QStringLiteral("webm"), QStringLiteral("avi"), QStringLiteral("flv"), QStringLiteral("m4v"), QStringLiteral("ogg"), QStringLiteral("ogv"), QStringLiteral("wmv"), QStringLiteral("mpg"), QStringLiteral("mpeg"), QStringLiteral("3gp"), QStringLiteral("mts"), QStringLiteral("m2ts")};
+// The error of an operation refused while files of the open root are being encrypted or decrypted; the refusal has
+// its own toast.
+static const QString kVaultBusy = QStringLiteral("vault pass active");
+// Pictures pasted from the clipboard wait in such folders until they are added; plain, so they go with the room.
+static QSet<QString> pasteFolders;
+static void removePasteFolders() {
+  for (const QString &directory : std::exchange(pasteFolders, {})) QDir(directory).removeRecursively();
+}
 // "._name" files are AppleDouble metadata from FAT, exFAT and network volumes, not pictures.
 static bool isMediaFile(const QString &path) {
   const QFileInfo info(path);
@@ -397,6 +405,7 @@ void MainWindow::buildContent() {
     const QString root = privacyEnabled_ && !ui_.decoyRoot.isEmpty() ? ui_.decoyRoot : effectiveRoot();
     if (!rootAllowed(root)) return;
     if (privacyEnabled_ && !ui_.decoyRoot.isEmpty()) displayDecoy_ = true;
+    decoyVault_.clear();
     allowOpen_ = true;
     confirmScreen_->hide();
     openRoot(effectiveRoot());
@@ -485,6 +494,7 @@ void MainWindow::buildContent() {
     const QString name = album.section(QLatin1Char('/'), -1);
     moveAlbum(album, parent, [this, name](const QString &error) {
       if (error.isEmpty()) return showToast(0, t("toast.albumMoved", {{"album", name}}));
+      if (error == kVaultBusy) return;
       qWarning("move album: %s", qPrintable(error));
       showToast(1, error.contains(QLatin1String("already exists")) ? t("toast.albumExists", {{"album", name}}) : t("toast.albumMoveFailed"));
     });
@@ -548,7 +558,7 @@ void MainWindow::buildContent() {
       showToast(0, t("toast.pathCopied"));
     }, [this, album] {
       deleteAlbum(album.id, [this](const QString &error) {
-        if (error.isEmpty()) return;
+        if (error.isEmpty() || error == kVaultBusy) return;
         qWarning("delete album: %s", qPrintable(error));
         showToast(1, t("toast.albumDeleteFailed"));
       });
@@ -574,6 +584,8 @@ void MainWindow::buildActions() {
   QAction *selectAll = add(QKeySequence::SelectAll, [this] { if (galleryKeysAllowed()) gallery_->selectAll(); }, "hotkeys.selectAll");
   QAction *clearSelection = add(QKeySequence(Qt::CTRL | Qt::Key_D), [this] { if (galleryKeysAllowed()) gallery_->clearSelection(); }, "hotkeys.clearSelection");
   QAction *copy = add(QKeySequence::Copy, [this] {
+    // Shortcuts reach the window under the lock and unlock screens too.
+    if (locked_ || unfocused_ || vaultScreen_->isVisible()) return;
     if (viewer_->isOpen()) return copyItems({viewer_->item()});
     if (galleryKeysAllowed() && gallery_->selectionCount() > 0) gallery_->collectSelection([this](const QVector<MediaItem> &items) { copyItems(items); });
   }, "hotkeys.copyToClipboard");
@@ -743,7 +755,7 @@ void MainWindow::onSettings(const QJsonObject &settings) {
     offeredRoots_.clear();
     offerEncryption();
   }
-  if (lockscreenEnabled_) inactivity_.start();
+  if (lockscreenEnabled_ || vaultLockable()) inactivity_.start();
   else {
     inactivity_.stop();
     if (locked_) setLocked(false);
@@ -754,6 +766,7 @@ void MainWindow::updatePrivacySurface() {
   const bool vaultShown = inProtectedRoot() || vaultScreen_->isVisible();
   if (QGuiApplication::platformName() != QLatin1String("offscreen")) Platform::setContentProtected(this, (privacyEnabled_ && ui_.contentProtected) || vaultShown);
   applyExportGate();
+  updateToastPrivacy();
   if (!privacyEnabled_ && unfocused_) setUnfocused(false);
   if (privacyEnabled_ && !isActiveWindow() && QGuiApplication::applicationState() != Qt::ApplicationActive) setUnfocused(true);
 }
@@ -789,10 +802,13 @@ void MainWindow::showStartScreens() {
   allowOpen_ = true;
   openRoot(ui_.rootDir);
 }
-void MainWindow::showMissingRoot(const QString &root) {
+void MainWindow::showMissingRoot(const QString root) {  // A copy: closeRoom() below clears model_.root.
   // The library may sit on an unmounted drive or a locked encrypted volume: keep it saved and offer a retry.
+  // An unlocked encrypted root on a drive that went away locks: Retry must ask for its password again.
+  if (!vaultRoot_.isEmpty() || displayDecoy_) closeRoom();
   missingRoot_ = root;
   allowOpen_ = false;
+  rootEpoch_++;
   viewer_->closeViewer();
   if (duplicatesVisible()) showDuplicates(false);
   watcher_.stop();
@@ -1023,7 +1039,9 @@ bool MainWindow::openRoot(const QString &root, QString album) {
   directoryScreen_->hide();
   const QJsonObject vault = vaultStatus(active);
   if (vault.value(QLatin1String("vault")).toBool() && vault.value(QLatin1String("locked")).toBool()) {
-    // Opening continues once the root is unlocked.
+    // Opening continues once the root is unlocked. The library open until now closes first: behind the unlock screen
+    // it would stay unlocked, and settings could reopen it without a password.
+    if (!model_.root.isEmpty()) closeRoom();
     showVaultUnlock(active);
     return true;
   }
@@ -1033,11 +1051,18 @@ bool MainWindow::openRoot(const QString &root, QString album) {
     pipeline_.clear();
     tree_->dropIcons();
     SecureMedia::clearExports();
+    removePasteFolders();
   }
-  if (active != model_.root) dropVaultPass();
+  if (active != model_.root) {
+    dropVaultPass();
+    rootEpoch_++;
+    vaultReport_ = 0;
+    vaultPhase_.clear();
+  }
   vaultRoot_ = vault.value(QLatin1String("vault")).toBool() ? active : QString();
   vaultScreen_->hide();
-  if (inProtectedRoot()) inactivity_.start();
+  if (!displayDecoy_) decoyVault_.clear();
+  if (vaultLockable()) inactivity_.start();
   exportAllowed_ = false;
   updatePrivacySurface();
   model_.setRoot(active);
@@ -1414,10 +1439,7 @@ void MainWindow::afterMutation(const QStringList &albums, std::function<void()> 
     });
 }
 void MainWindow::moveItems(const QVector<MediaItem> &items, const QString &targetId, std::function<void(QString)> done) {
-  if (vaultPass_) {
-    if (done) done(QStringLiteral("vault pass active"));
-    return;
-  }
+  if (refuseDuringVaultPass(done)) return;
   const AlbumInfo *target = model_.albumById(targetId);
   if (!target || items.isEmpty()) {
     if (done) done(QStringLiteral("no target or empty"));
@@ -1472,10 +1494,7 @@ void MainWindow::moveItems(const QVector<MediaItem> &items, const QString &targe
   (*step)(0);
 }
 void MainWindow::deleteItems(const QVector<MediaItem> &items, std::function<void(QString)> done) {
-  if (vaultPass_) {
-    if (done) done(QStringLiteral("vault pass active"));
-    return;
-  }
+  if (refuseDuringVaultPass(done)) return;
   if (items.isEmpty()) {
     if (done) done(QStringLiteral("empty"));
     return;
@@ -1675,20 +1694,45 @@ void MainWindow::runImport(const ImportPlan &plan, const QString &albumId, std::
   auto step = std::make_shared<std::function<void(int)>>();
   auto failed = std::make_shared<int>(unplaced);
   auto failedNames = std::make_shared<QStringList>(unplacedNames);
+  // The report number after which the last batch's files are sealed; -1 while no pass is sealing them.
+  auto sealAfter = std::make_shared<int>(-1);
+  const quint64 epoch = rootEpoch_;
   *step = [=, this](int index) {
+    // Locked, closed or switched while adding: the rest is not copied (into a locked encrypted root it would stay
+    // plain), and the toast says how far it got.
+    if (epoch != rootEpoch_) {
+      QTimer::singleShot(0, [step] { *step = nullptr; });
+      int added = 0;
+      for (int i = 0; i < index; i++) added += batches.at(i).second.size();
+      added = qMax(0, added - (*failed - unplaced));
+      toasts_->update(toast, ToastHost::Error, t("toast.importStopped", {{"added", QString::number(added)}, {"count", QString::number(count)}}));
+      markBusy(touched, -1);
+      if (done) done(QStringLiteral("library closed"));
+      return;
+    }
     if (index >= batches.size()) {
       QTimer::singleShot(0, [step] { *step = nullptr; });
       const int added = count - *failed;
-      if (*failed == 0 && inProtectedRoot()) {
-        // One toast for adding and encrypting: it finishes with a lock once the files are sealed.
-        const QString text = I18n::n("toast.addedFiles", added);
-        if (vaultPass_) sealToasts_.push_back({toast, text});
-        else toasts_->setIcon(toasts_->update(toast, ToastHost::Success, text), "lock");
-      } else if (*failed == 0) toasts_->update(toast, ToastHost::Success, I18n::n("toast.addedFiles", added));
-      else if (added > 0) toasts_->update(toast, ToastHost::Error, t("toast.partialImport", {{"added", QString::number(added)}, {"failed", QString::number(*failed)}, {"files", failedNames->mid(0, 3).join(QStringLiteral(", "))}}));
-      else toasts_->update(toast, ToastHost::Error, t("toast.noFilesAdded"));
+      ToastHost::Kind kind = ToastHost::Success;
+      QString text = I18n::n("toast.addedFiles", added);
+      if (*failed > 0 && added > 0) {
+        kind = ToastHost::Error;
+        text = t("toast.partialImport", {{"added", QString::number(added)}, {"failed", QString::number(*failed)}, {"files", failedNames->mid(0, 3).join(QStringLiteral(", "))}});
+      } else if (*failed > 0) {
+        kind = ToastHost::Error;
+        text = t("toast.noFilesAdded");
+      }
+      if (added > 0 && inProtectedRoot() && *sealAfter >= 0) awaitSeal(toast, added, kind, text, *sealAfter);
+      else toasts_->update(toast, kind, text);
       markBusy(touched, -1);
-      afterMutation({albumId}, [done, failed] {
+      // Model callbacks may be discarded when a lock or root switch invalidates their listing. The caller still
+      // needs completion (including clipboard cleanup), even if reconciliation is cancelled.
+      auto completion = std::shared_ptr<bool>(new bool(false), [done](bool *delivered) {
+        if (!*delivered && done) done(QStringLiteral("library closed"));
+        delete delivered;
+      });
+      afterMutation({albumId}, [done, failed, completion] {
+        *completion = true;
         if (done) done(*failed ? QStringLiteral("failed %1").arg(*failed) : QString());
       });
       return;
@@ -1697,6 +1741,7 @@ void MainWindow::runImport(const ImportPlan &plan, const QString &albumId, std::
     QJsonArray files;
     for (const QString &path : batch) files.push_back(QJsonObject{{QStringLiteral("name"), QFileInfo(path).fileName()}, {QStringLiteral("sourcePath"), path}});
     core_.call(QStringLiteral("add_media_files"), {{QStringLiteral("dir"), target}, {QStringLiteral("files"), files}}, [=, this](const QJsonValue &result, const QString &error) {
+      if (const QJsonObject answer = result.toObject(); answer.value(QLatin1String("sealing")).toBool()) *sealAfter = qMax(*sealAfter, answer.value(QLatin1String("report")).toInt());
       for (const auto &row : result.toObject().value(QLatin1String("failed")).toArray()) {
         (*failed)++;
         *failedNames << row.toObject().value(QLatin1String("name")).toString();
@@ -1718,20 +1763,14 @@ void MainWindow::refresh(std::function<void()> done) {
   afterMutation({}, std::move(done));
 }
 void MainWindow::moveAlbum(const QString &albumId, const QString &parentId, std::function<void(QString)> done) {
-  if (vaultPass_) {
-    if (done) done(QStringLiteral("vault pass active"));
-    return;
-  }
+  if (refuseDuringVaultPass(done)) return;
   core_.call(QStringLiteral("move_album"), {{QStringLiteral("rootDir"), model_.root}, {QStringLiteral("albumId"), albumId}, {QStringLiteral("newParentId"), parentId.isEmpty() ? QJsonValue() : QJsonValue(parentId)}}, [this, done = std::move(done), albumId](const QJsonValue &result, const QString &error) {
     if (!error.isEmpty()) qWarning("move album: %s", qPrintable(error));
     followRenamedAlbum(albumId, error.isEmpty() ? result.toObject().value(QLatin1String("newRelativePath")).toString() : QString(), error, std::move(done));
   });
 }
 void MainWindow::renameAlbum(const QString &albumId, const QString &name, std::function<void(QString)> done) {
-  if (vaultPass_) {
-    if (done) done(QStringLiteral("vault pass active"));
-    return;
-  }
+  if (refuseDuringVaultPass(done)) return;
   core_.call(QStringLiteral("rename_album"), {{QStringLiteral("rootDir"), model_.root}, {QStringLiteral("albumId"), albumId}, {QStringLiteral("newName"), name}}, [this, albumId, done = std::move(done)](const QJsonValue &result, const QString &error) {
     // The core trims the name and replaces path separators, so the new id comes from its answer.
     followRenamedAlbum(albumId, error.isEmpty() ? result.toObject().value(QLatin1String("newRelativePath")).toString() : QString(), error, std::move(done));
@@ -1753,10 +1792,7 @@ void MainWindow::followRenamedAlbum(const QString &from, const QString &to, cons
   });
 }
 void MainWindow::deleteAlbum(const QString &albumId, std::function<void(QString)> done) {
-  if (vaultPass_) {
-    if (done) done(QStringLiteral("vault pass active"));
-    return;
-  }
+  if (refuseDuringVaultPass(done)) return;
   core_.call(QStringLiteral("delete_album"), {{QStringLiteral("rootDir"), model_.root}, {QStringLiteral("albumId"), albumId}}, [this, albumId, done = std::move(done)](const QJsonValue &, const QString &error) {
     if (error.isEmpty() && (model_.album == albumId || model_.album.startsWith(albumId + QLatin1Char('/')))) {
       model_.album.clear();
@@ -1805,8 +1841,13 @@ void MainWindow::createAlbum(const QString &parentPath, const QString &name, std
   });
 }
 void MainWindow::setFavorite(const MediaItem &item, bool favorite, std::function<void(QString)> done) {
+  // The pass renames the files it seals: a favorite set on the old name would be lost.
+  if (refuseDuringVaultPass(done)) return;
   core_.call(QStringLiteral("set_media_favorite"), {{QStringLiteral("path"), item.path()}, {QStringLiteral("favorite"), favorite}}, [this, item, favorite, done = std::move(done)](const QJsonValue &, const QString &error) {
-    if (error.isEmpty()) {
+    if (!error.isEmpty()) {
+      qWarning("favorite: %s", qPrintable(error));
+      showToast(1, t("toast.favoriteFailed"));
+    } else {
       if (viewer_->isOpen() && viewer_->currentPath() == item.path()) viewer_->setFavorite(favorite);
       favoriteCounts_[item.albumId] = qMax(0, favoriteCounts_.value(item.albumId) + (favorite ? 1 : -1));
       updateHeader();
@@ -1818,6 +1859,7 @@ void MainWindow::setFavorite(const MediaItem &item, bool favorite, std::function
   });
 }
 void MainWindow::setItemsDate(const QVector<MediaItem> &items, qint64 timestamp, std::function<void(QString)> done) {
+  if (refuseDuringVaultPass(done)) return;
   QMap<QString, QJsonArray> byAlbum;
   for (const MediaItem &item : items) byAlbum[item.albumPath].push_back(item.name);
   auto left = std::make_shared<int>(byAlbum.size());
@@ -1835,7 +1877,7 @@ void MainWindow::setItemsDate(const QVector<MediaItem> &items, qint64 timestamp,
   }
 }
 void MainWindow::copyItems(const QVector<MediaItem> &items) {
-  if (items.isEmpty()) return;
+  if (items.isEmpty() || refuseDuringVaultPass({})) return;
   if (inProtectedRoot()) {
     confirmExport([this, items] {
       const auto urls = exportUrls(items);
@@ -1870,56 +1912,59 @@ void MainWindow::pasteFromClipboard() {
     const QImage image = qvariant_cast<QImage>(mime->imageData());
     const QString directory = QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation)).filePath(QStringLiteral("room237-paste-") + QUuid::createUuid().toString(QUuid::Id128));
     QDir().mkpath(directory);
+    pasteFolders.insert(directory);
     QFile::setPermissions(directory, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
     const QString file = QDir(directory).filePath(QStringLiteral("pasted-%1.png").arg(QDateTime::currentMSecsSinceEpoch()));
     if (image.save(file, "PNG")) {
       QFile::setPermissions(file, QFile::ReadOwner | QFile::WriteOwner);
-      importPaths({file}, model_.album, [directory](const QString &) { QDir(directory).removeRecursively(); });
+      // The plain picture goes on every path, also when the import's callback is dropped (a lock, a root switch).
+      const std::shared_ptr<void> cleanup(nullptr, [directory](void *) { QDir(directory).removeRecursively(); pasteFolders.remove(directory); });
+      importPaths({file}, model_.album, [cleanup](const QString &) {});
       return;
     }
     QDir(directory).removeRecursively();
   }
   if (!paths.isEmpty()) importPaths(paths, model_.album);
 }
-void MainWindow::selectedOrItem(int index, std::function<void(QVector<MediaItem>)> done) {
-  const MediaItem *item = model_.item(index);
-  if (gallery_->selectionCount() > 0 && gallery_->isSelected(index)) return gallery_->collectSelection(std::move(done));
-  if (gallery_->selectionCount() > 0) return gallery_->collectSelection(std::move(done));
-  done(item ? QVector<MediaItem>{*item} : QVector<MediaItem>{});
+// The item is the one the menu was opened on, not an index: the list may have been reloaded and reordered since.
+void MainWindow::selectedOrItem(const MediaItem &item, bool useSelection, std::function<void(QVector<MediaItem>)> done) {
+  if (useSelection && gallery_->selectionCount() > 0) return gallery_->collectSelection(std::move(done));
+  done({item});
 }
 void MainWindow::showMediaMenu(int index, QPoint global) {
   const MediaItem *item = model_.item(index);
   if (!item) return;
   const MediaItem media = *item;
-  const int selected = gallery_->selectionCount();
+  const bool useSelection = gallery_->isSelected(index);
+  const int selected = useSelection ? gallery_->selectionCount() : 0;
   const int count = qMax(1, selected);
   QVector<MenuItem> menu;
-  menu.push_back({"copy", selected > 1 ? I18n::n("contextMenu.copyFiles", selected) : t("contextMenu.copyFile"), [this, index] { selectedOrItem(index, [this](const QVector<MediaItem> &items) { copyItems(items); }); }});
+  menu.push_back({"copy", selected > 1 ? I18n::n("contextMenu.copyFiles", selected) : t("contextMenu.copyFile"), [this, media, useSelection] { selectedOrItem(media, useSelection, [this](const QVector<MediaItem> &items) { copyItems(items); }); }});
   if (selected <= 1) {
     menu.push_back({Platform::fileManagerIcon(), t("contextMenu.revealIn", {{"fileManager", Platform::fileManagerName()}}), [media] { Platform::revealInFileManager(media.path()); }});
-    menu.push_back({"link", t("contextMenu.copyPath"), [this, media] {
+    menu.push_back({"link", t("contextMenu.copyPath"), [this, media, useSelection] {
       QGuiApplication::clipboard()->setText(media.path());
       showToast(0, t("toast.pathCopied"));
     }});
   }
   MenuItem date{"calendar-clock", count > 1 ? I18n::n("contextMenu.changeDateFor", count) : t("contextMenu.changeDate")};
   date.separatorBefore = true;
-  date.panel = [this, media, index](QWidget *host) -> Popover * {
+  date.panel = [this, media, useSelection](QWidget *host) -> Popover * {
     const double seconds = media.displayDate();
-    return new DatePanel(host, seconds > 0 ? QDateTime::fromSecsSinceEpoch(qint64(seconds)) : QDateTime::currentDateTime(), [this, index](const QDateTime &when) {
-      selectedOrItem(index, [this, when](const QVector<MediaItem> &items) { setItemsDate(items, when.toSecsSinceEpoch()); });
+    return new DatePanel(host, seconds > 0 ? QDateTime::fromSecsSinceEpoch(qint64(seconds)) : QDateTime::currentDateTime(), [this, media, useSelection](const QDateTime &when) {
+      selectedOrItem(media, useSelection, [this, when](const QVector<MediaItem> &items) { setItemsDate(items, when.toSecsSinceEpoch()); });
     });
   };
   menu.push_back(date);
   MenuItem move{"folder-open", count > 1 ? I18n::n("contextMenu.moveItems", count) : t("contextMenu.moveToAlbum")};
-  move.submenu = [this, media, index]() {
+  move.submenu = [this, media, useSelection]() {
     QVector<MenuItem> albums;
     bool any = false;
     for (int i = 0; i < tree_->rowCount(); i++) {
       const QString id = tree_->rowId(i);
       const AlbumInfo *album = model_.albumById(id);
       if (!album || id == kFavoritesId) continue;
-      MenuItem entry{"folder", album->name, [this, id, index] { selectedOrItem(index, [this, id](const QVector<MediaItem> &items) { moveItems(items, id); }); }, id != media.albumId};
+      MenuItem entry{"folder", album->name, [this, id, media, useSelection] { selectedOrItem(media, useSelection, [this, id](const QVector<MediaItem> &items) { moveItems(items, id); }); }, id != media.albumId};
       entry.indent = id.count(QLatin1Char('/'));
       any |= id != media.albumId;
       albums.push_back(entry);
@@ -1931,10 +1976,10 @@ void MainWindow::showMediaMenu(int index, QPoint global) {
   MenuItem remove{"trash", count > 1 ? I18n::n("contextMenu.deleteCount", count) : t("contextMenu.delete")};
   remove.danger = true;
   remove.separatorBefore = true;
-  remove.panel = [this, index, count](QWidget *host) -> Popover * {
-    return new DeleteSubmenu(host, I18n::n("contextMenu.deleteItems", count), t("contextMenu.deleteWarning"), t("contextMenu.delete"), [this, index, host] {
+  remove.panel = [this, media, count, useSelection](QWidget *host) -> Popover * {
+    return new DeleteSubmenu(host, I18n::n("contextMenu.deleteItems", count), t("contextMenu.deleteWarning"), t("contextMenu.delete"), [this, media, host, useSelection] {
       for (Menu *open : host->findChildren<Menu *>(Qt::FindDirectChildrenOnly)) open->closeNow();
-      selectedOrItem(index, [this](const QVector<MediaItem> &items) { deleteItems(items); });
+      selectedOrItem(media, useSelection, [this](const QVector<MediaItem> &items) { deleteItems(items); });
     });
   };
   menu.push_back(remove);
@@ -1967,7 +2012,7 @@ void MainWindow::showAlbumMenu(const QString &albumId, QPoint global) {
         return;
       }
       renameAlbum(album.id, cleaned, [this, cleaned](const QString &error) {
-        if (error.isEmpty()) return;
+        if (error.isEmpty() || error == kVaultBusy) return;
         qWarning("rename album: %s", qPrintable(error));
         showToast(1, error.contains(QLatin1String("already exists")) ? t("toast.albumExists", {{"album", cleaned}}) : t("toast.albumRenameFailed"));
       });
@@ -1984,7 +2029,9 @@ void MainWindow::showAlbumMenu(const QString &albumId, QPoint global) {
     QVector<MenuItem> targets;
     targets.push_back({"chevron-left", t("album.moveTo"), [this, album, global] { showAlbumMenu(album.id, global); }});
     MenuItem root{"folder", t("album.libraryRoot"), [this, album] {
-      moveAlbum(album.id, {}, [this, album](const QString &error) { showToast(error.isEmpty() ? 0 : 1, error.isEmpty() ? t("toast.albumMoved", {{"album", album.name}}) : t("toast.albumMoveFailed")); });
+      moveAlbum(album.id, {}, [this, album](const QString &error) {
+        if (error != kVaultBusy) showToast(error.isEmpty() ? 0 : 1, error.isEmpty() ? t("toast.albumMoved", {{"album", album.name}}) : t("toast.albumMoveFailed"));
+      });
     }, !album.parent.isEmpty()};
     root.separatorBefore = true;
     targets.push_back(root);
@@ -1993,7 +2040,9 @@ void MainWindow::showAlbumMenu(const QString &albumId, QPoint global) {
       const AlbumInfo *target = model_.albumById(id);
       if (!target || id == album.id || id.startsWith(album.id + QLatin1Char('/'))) continue;
       MenuItem entry{"folder", target->name, [this, album, id] {
-        moveAlbum(album.id, id, [this, album](const QString &error) { showToast(error.isEmpty() ? 0 : 1, error.isEmpty() ? t("toast.albumMoved", {{"album", album.name}}) : t("toast.albumMoveFailed")); });
+        moveAlbum(album.id, id, [this, album](const QString &error) {
+        if (error != kVaultBusy) showToast(error.isEmpty() ? 0 : 1, error.isEmpty() ? t("toast.albumMoved", {{"album", album.name}}) : t("toast.albumMoveFailed"));
+      });
       }, id != album.parent};
       entry.indent = id.count(QLatin1Char('/'));
       targets.push_back(entry);
@@ -2005,7 +2054,7 @@ void MainWindow::showAlbumMenu(const QString &albumId, QPoint global) {
   MenuItem remove{"trash", t("common.delete") + QStringLiteral("…"), [this, album, anchor] {
     auto *panel = new ConfirmPanel(host_, t("album.deleteNamed", {{"album", album.name}}), t("album.deleteDescription"), t("common.delete"), [this, album] {
       deleteAlbum(album.id, [this](const QString &error) {
-        if (error.isEmpty()) return;
+        if (error.isEmpty() || error == kVaultBusy) return;
         qWarning("delete album: %s", qPrintable(error));
         showToast(1, t("toast.albumDeleteFailed"));
       });
@@ -2063,6 +2112,9 @@ SettingsCallbacks MainWindow::settingsCallbacks() {
   return c;
 }
 void MainWindow::openSettings() {
+  // Ctrl+, reaches the window under the lock and unlock screens: settings there would change the root or show the
+  // decoy gallery's folder.
+  if (locked_ || vaultScreen_->isVisible() || unfocused_) return;
   auto *panel = new SettingsPanel(host_, settingsCallbacks());
   settingsButton_->setHeld(true);
   connect(panel, &Popover::closed, settingsButton_, [this] { settingsButton_->setHeld(false); });
@@ -2090,9 +2142,19 @@ void MainWindow::openAdvancedSettings() {
   dialog->openAt(QRect(host_->width() / 2, (host_->height() - size.height()) / 2 - 7, 1, 1), Qt::BottomEdge, Qt::AlignHCenter);
 }
 void MainWindow::setLocked(bool locked) {
-  if (locked && inProtectedRoot()) {
-    lockVault();
-    return;
+  if (locked) {
+    // An encrypted root is never covered by the lock screen: it locks, and its unlock screen is the lock. The decoy
+    // shown after the decoy password locks the same way, and nothing goes over an unlock screen that is already up.
+    if (vaultScreen_->isVisible()) return;
+    // The start screens (folder choice, open confirmation, a missing folder) show no library: the L key does not lock
+    // there either.
+    if (!allowOpen_) return;
+    // The recovery key is shown once; a lock now would leave its dialog under the unlock screen, and over the decoy.
+    if (setupOpen()) return;
+    if (vaultLockable()) {
+      lockVault();
+      return;
+    }
   }
   if (locked == locked_) return;
   locked_ = locked;
@@ -2104,7 +2166,7 @@ void MainWindow::setLocked(bool locked) {
     lockScreen_->setGeometry(host_->rect());
     lockScreen_->show();
     lockScreen_->raise();
-    toasts_->setHiddenForPrivacy(true);
+    updateToastPrivacy();
   } else {
     // Leaving takes 300ms; the frosted copy holds no readable detail, and the app underneath is back.
     if (const int duration = Theme::motion(300)) {
@@ -2114,9 +2176,11 @@ void MainWindow::setLocked(bool locked) {
     } else {
       lockScreen_->hide();
     }
-    toasts_->setHiddenForPrivacy(unfocused_);
+    updateToastPrivacy();
     if (lockscreenEnabled_) inactivity_.start();
     (viewer_->isOpen() ? static_cast<QWidget *>(viewer_) : gallery_)->setFocus();
+    // An offer held back by the lock comes now.
+    QTimer::singleShot(0, this, &MainWindow::offerEncryption);
   }
   gallery_->setBlocked(locked || unfocused_);
   tree_->setBlocked(locked || unfocused_);
@@ -2131,7 +2195,7 @@ void MainWindow::setUnfocused(bool unfocused) {
   } else {
     shield_->hide();
   }
-  toasts_->setHiddenForPrivacy(unfocused || locked_);
+  updateToastPrivacy();
   gallery_->setBlocked(unfocused || locked_);
   tree_->setBlocked(unfocused || locked_);
   windowStateTimer_.start();
@@ -2145,7 +2209,8 @@ void MainWindow::resetRoot() {
   showStartScreens();
 }
 bool MainWindow::galleryKeysAllowed() const {
-  if (locked_ || unfocused_ || viewer_->isOpen() || duplicatesVisible() || !allowOpen_ || preload_->isVisible() || batchRunning_ || vaultPass_) return false;
+  // A short background pass sealing added files leaves the room usable; moves and deletions say why they wait.
+  if (locked_ || unfocused_ || vaultScreen_->isVisible() || viewer_->isOpen() || duplicatesVisible() || !allowOpen_ || preload_->isVisible() || batchRunning_) return false;
   for (Popover *popover : host_->findChildren<Popover *>(Qt::FindDirectChildrenOnly))
     if (popover->isOpen()) return false;
   return true;
@@ -2280,6 +2345,7 @@ void MainWindow::closeEvent(QCloseEvent *event) {
   pipeline_.clear();
   saveUiState();
   SecureMedia::clearExports();
+  removePasteFolders();
   core::shutdown();
   QMainWindow::closeEvent(event);
 }
@@ -2313,7 +2379,7 @@ bool MainWindow::eventFilter(QObject *object, QEvent *event) {
     }
     return false;
   }
-  if ((lockscreenEnabled_ || inProtectedRoot()) && !locked_ && (event->type() == QEvent::MouseMove || event->type() == QEvent::KeyPress || event->type() == QEvent::MouseButtonPress)) inactivity_.start();
+  if ((lockscreenEnabled_ || vaultLockable()) && !locked_ && (event->type() == QEvent::MouseMove || event->type() == QEvent::KeyPress || event->type() == QEvent::MouseButtonPress)) inactivity_.start();
   if ((event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick) && object->isWidgetType() &&
       static_cast<QWidget *>(object)->window() == this && Platform::titleBand() > 0)
     return handleTitlePress(static_cast<QMouseEvent *>(event));
@@ -2326,7 +2392,7 @@ bool MainWindow::eventFilter(QObject *object, QEvent *event) {
   lastKeyStamp_ = key->timestamp();
   lastKey_ = key->key();
   // While the processing screen is up, keys reach only its own controls; the lock and unlock screens stay above it.
-  const bool lockKey = (lockscreenEnabled_ || inProtectedRoot()) && keyIs(key, QLatin1Char('l')) && !(key->modifiers() & (Qt::ControlModifier | Qt::MetaModifier | Qt::AltModifier));
+  const bool lockKey = (lockscreenEnabled_ || vaultLockable()) && keyIs(key, QLatin1Char('l')) && !(key->modifiers() & (Qt::ControlModifier | Qt::MetaModifier | Qt::AltModifier));
   if (preload_->isVisible() && !locked_ && !vaultScreen_->isVisible() && !preload_->isAncestorOf(widget) && !lockKey) return true;
   if (vaultScreen_->isVisible()) {
     // Command-U opens the decoy gallery; typing goes to the fields.
@@ -2360,7 +2426,7 @@ bool MainWindow::eventFilter(QObject *object, QEvent *event) {
     setDebuggerVisible(false);
     return true;
   }
-  if ((lockscreenEnabled_ || inProtectedRoot()) && keyIs(key, QLatin1Char('l')) && !(key->modifiers() & (Qt::ControlModifier | Qt::MetaModifier | Qt::AltModifier))) {
+  if (lockKey) {
     setLocked(true);
     return true;
   }
@@ -2395,6 +2461,7 @@ void MainWindow::onVaultUnlocked(bool decoy) {
     if (ui_.decoyRoot.isEmpty() || !rootAllowed(ui_.decoyRoot)) return;
     vaultScreen_->hide();
     displayDecoy_ = true;
+    decoyVault_ = root;
     allowOpen_ = true;
     openRoot(ui_.decoyRoot);
     updatePrivacySurface();
@@ -2409,52 +2476,121 @@ void MainWindow::onVaultUnlocked(bool decoy) {
   if (recovered) QTimer::singleShot(0, this, &MainWindow::replaceFactor);
 }
 void MainWindow::lockWhenIdle() {
-  if (!(lockscreenEnabled_ || inProtectedRoot()) || locked_ || inactivity_.isActive()) return;
-  // Locking stops an encryption pass halfway and leaves plain files on disk: the lock waits for the pass to end.
-  if (vaultPass_) {
+  if (!(lockscreenEnabled_ || vaultLockable()) || locked_ || vaultScreen_->isVisible() || inactivity_.isActive()) return;
+  // Locking stops an encryption pass halfway and leaves plain files on disk, and it would bury a recovery key that is
+  // shown once: the lock waits for the pass to end and for the setup to close.
+  if (vaultPass_ || setupOpen()) {
     QTimer::singleShot(10000, this, &MainWindow::lockWhenIdle);
     return;
   }
   setLocked(true);
+}
+bool MainWindow::setupOpen() const {
+  for (const HardeningSetup *setup : host_->findChildren<HardeningSetup *>())
+    if (setup->isOpen()) return true;
+  return false;
+}
+void MainWindow::updateToastPrivacy() {
+  // Toasts name albums and files: none shows over the lock screen, the unlock screen or the privacy shield.
+  toasts_->setHiddenForPrivacy(locked_ || unfocused_ || vaultScreen_->isVisible());
 }
 void MainWindow::dropVaultPass() {
   vaultPass_ = false;
   vaultRefresh_.stop();
   preload_->finishVault();
   if (vaultToast_) toasts_->dismiss(std::exchange(vaultToast_, 0));
-  for (const auto &[id, text] : std::exchange(sealToasts_, {})) toasts_->update(id, ToastHost::Success, text);
+  // The pass goes on without the room or finishes at the next unlock: the files were added, not yet sealed.
+  for (const SealToast &seal : std::exchange(sealToasts_, {})) toasts_->dismiss(seal.id);
 }
-void MainWindow::lockVault() {
-  const QString root = vaultRoot_;
+void MainWindow::showVaultToast(const QString &text, int after) {
+  if (vaultToast_) toasts_->dismiss(vaultToast_);
+  vaultToast_ = toasts_->show(ToastHost::Loading, text);
+  vaultToastAfter_ = after;
+  // The pass may have ended before its request was answered.
+  if (after >= 0 && vaultReport_ > after) settleVaultToast(vaultPhase_, vaultError_);
+}
+void MainWindow::settleVaultToast(const QString &phase, const QString &error) {
+  const int toast = std::exchange(vaultToast_, 0);
+  if (!toast) return;
+  if (phase == QLatin1String("incomplete")) toasts_->update(toast, ToastHost::Error, t("security.toast.incomplete", {{"error", error}}));
+  else if (phase == QLatin1String("decrypted")) toasts_->setIcon(toasts_->update(toast, ToastHost::Success, t("security.toast.decrypted")), "lock-open");
+  else toasts_->setIcon(toasts_->update(toast, ToastHost::Success, t("security.toast.encrypted")), "lock");
+}
+void MainWindow::settleSeal(const SealToast &seal, const QString &phase) {
+  if (phase == QLatin1String("incomplete")) {
+    toasts_->update(seal.id, ToastHost::Error, t("security.toast.incomplete", {{"error", vaultError_}}));
+    return;
+  }
+  const int shown = toasts_->update(seal.id, seal.kind, seal.text);
+  if (phase == QLatin1String("encrypted")) toasts_->setIcon(shown, "lock");
+}
+// Files added to an encrypted root are sealed by a background pass. Their toast stays busy until the pass that covers
+// them reports (a report numbered after `after`, the number the core gave with the last batch), and only then says
+// they were added, with a lock.
+void MainWindow::awaitSeal(int toast, int added, ToastHost::Kind kind, const QString &text, int after) {
+  const SealToast seal{toast, kind, text, after};
+  if (vaultReport_ > after) return settleSeal(seal, vaultPhase_);
+  sealToasts_.push_back(seal);
+  sealToasts_.last().id = toasts_->update(toast, ToastHost::Loading, I18n::n("toast.encryptingAdded", added));
+}
+bool MainWindow::refuseDuringVaultPass(const std::function<void(QString)> &done) {
+  if (!vaultPass_) return false;
+  showToast(2, vaultPhaseRunning_ == QLatin1String("decrypting") ? t("security.toast.busyDecrypting") : t("security.toast.busy"));
+  if (done) done(kVaultBusy);
+  return true;
+}
+// Everything of the open library leaves the screen and memory: an encrypted root is locked in the core, decrypted
+// previews and copies are dropped, and an import still running stops.
+void MainWindow::closeRoom() {
   dropVaultPass();
+  rootEpoch_++;
   reconcileTimer_.stop();
   reconcileAlbums_.clear();
   reconcileRoot_ = false;
   thumbRefresh_.stop();
   coverRefresh_.stop();
   duplicateProbe_.stop();
-  core_.call(QStringLiteral("vault_lock"), {{QStringLiteral("root"), root}});
+  vaultRefresh_.stop();
+  if (!vaultRoot_.isEmpty()) core_.call(QStringLiteral("vault_lock"), {{QStringLiteral("root"), vaultRoot_}});
   Popover::closeAll(host_);
   viewer_->closeViewer();
   if (duplicatesVisible()) showDuplicates(false);
+  dupButton_->hide();
+  setDebuggerVisible(false);
+  logger_->hide();
   watcher_.stop();
   // Nothing decrypted stays in memory or on disk: previews, the open album and copies for other apps.
   pipeline_.clear();
   model_.setRoot(QString());
   model_.album.clear();
+  model_.favoritesAlbum = false;
   model_.albums.clear();
   model_.reload();
+  albumsReady_ = false;
   rebuildTree();
   tree_->dropIcons();
   SecureMedia::clearExports();
+  removePasteFolders();
   exportAllowed_ = false;
   vaultRoot_.clear();
+  displayDecoy_ = false;
+  decoyVault_.clear();
   allowOpen_ = false;
+  vaultReport_ = 0;
+  vaultPhase_.clear();
+  updatePrivacySurface();
+}
+void MainWindow::lockVault() {
+  // The decoy goes back to the unlock screen it was opened from; the real root stayed locked behind it.
+  const QString root = inProtectedRoot() ? vaultRoot_ : decoyVault_;
+  if (root.isEmpty()) return;
+  closeRoom();
   showVaultUnlock(root);
 }
 void MainWindow::offerEncryption() {
   const QString root = model_.root;
-  if (!hardening_ || root.isEmpty() || displayDecoy_ || !albumsReady_ || preload_->isVisible() || offeredRoots_.contains(root)) return;
+  // Never over the lock or unlock screen: whoever stands at a locked room must not be able to encrypt it.
+  if (!hardening_ || root.isEmpty() || displayDecoy_ || !albumsReady_ || !allowOpen_ || locked_ || vaultScreen_->isVisible() || preload_->isVisible() || offeredRoots_.contains(root)) return;
   const QJsonObject status = vaultStatus(root);
   if (status.value(QLatin1String("vault")).toBool() || status.value(QLatin1String("nested")).toBool()) return;
   offeredRoots_.insert(root);
@@ -2466,10 +2602,10 @@ void MainWindow::startHardeningSetup() {
   const QString root = model_.root;
   if (root.isEmpty() || displayDecoy_) return;
   // The decoy password is offered only when there is a decoy gallery to show.
-  auto *setup = new HardeningSetup(host_, &core_, root, privacyEnabled_ && !ui_.decoyRoot.isEmpty(), [this, root] {
-    if (vaultToast_) toasts_->dismiss(vaultToast_);
-    vaultToast_ = toasts_->show(ToastHost::Loading, t("security.toast.encrypting"));
-    if (model_.root == root) openRoot(root, model_.album);
+  auto *setup = new HardeningSetup(host_, &core_, root, privacyEnabled_ && !ui_.decoyRoot.isEmpty(), [this, root](int after) {
+    if (model_.root != root) return;
+    showVaultToast(t("security.toast.encrypting"), after);
+    openRoot(root, model_.album);
   });
   setup->setObjectName(QStringLiteral("hardeningSetup"));
   openCentered(setup);
@@ -2478,18 +2614,17 @@ void MainWindow::startHardeningSetup() {
 void MainWindow::resumeEncryption() {
   const QString root = vaultRoot_;
   if (root.isEmpty()) return;
-  core_.call(QStringLiteral("vault_encrypt"), {{QStringLiteral("root"), root}}, [this](const QJsonValue &, const QString &error) {
+  core_.call(QStringLiteral("vault_encrypt"), {{QStringLiteral("root"), root}}, [this, root](const QJsonValue &value, const QString &error) {
     if (!error.isEmpty()) return showToast(1, error);
-    if (vaultToast_) toasts_->dismiss(vaultToast_);
-    vaultToast_ = toasts_->show(ToastHost::Loading, t("security.toast.encrypting"));
+    if (vaultRoot_ != root) return;
+    showVaultToast(t("security.toast.encrypting"), value.toObject().value(QLatin1String("report")).toInt(-1));
   });
 }
 void MainWindow::removeEncryption() {
   const QString root = vaultRoot_;
   if (root.isEmpty()) return;
-  auto *panel = new RemoveEncryption(host_, &core_, root, [this] {
-    if (vaultToast_) toasts_->dismiss(vaultToast_);
-    vaultToast_ = toasts_->show(ToastHost::Loading, t("security.toast.decrypting"));
+  auto *panel = new RemoveEncryption(host_, &core_, root, [this, root](int after) {
+    if (vaultRoot_ == root) showVaultToast(t("security.toast.decrypting"), after);
   });
   panel->setObjectName(QStringLiteral("removeEncryption"));
   openCentered(panel);
@@ -2503,55 +2638,59 @@ void MainWindow::replaceFactor() {
 void MainWindow::onVaultProgress(const QJsonObject &o) {
   const QString root = o.value(QLatin1String("root")).toString(), phase = o.value(QLatin1String("phase")).toString();
   const int done = o.value(QLatin1String("done")).toInt(), total = o.value(QLatin1String("total")).toInt();
-  // Locked during the removal of its encryption, the root finished it behind the unlock screen: it opens as a plain
-  // root, its password no longer exists.
+  // Removal can finish after a lock: keep the library closed and require an explicit open, since its password is gone.
   if (phase == QLatin1String("decrypted") && vaultScreen_->isVisible() && vaultScreen_->root() == root) {
     vaultScreen_->hide();
-    allowOpen_ = true;
-    openRoot(root);
+    confirmScreen_->setTexts(t("confirmOpen.title"), t("confirmOpen.subtitle", {{"folder", QFileInfo(root).fileName().toHtmlEscaped()}}));
+    confirmScreen_->setGeometry(host_->rect());
+    confirmScreen_->show();
+    confirmScreen_->raise();
+    updatePrivacySurface();
     return;
   }
   if (root != model_.root) return;
   const bool running = phase == QLatin1String("encrypting") || phase == QLatin1String("decrypting");
   if (running) {
     vaultPass_ = true;
+    vaultPhaseRunning_ = phase;
     duplicateProbe_.stop();
     coverRefresh_.stop();
-    // The processing screen appears after a 500ms grace period so tiny operations never flash, while larger or slower
-    // conversions (including small counts of large videos) cleanly block conflicting room actions. It waits for the
-    // setup dialog to close so the recovery key remains visible.
-    bool setupOpen = false;
-    for (const HardeningSetup *setup : host_->findChildren<HardeningSetup *>()) setupOpen |= setup->isOpen();
-    if (total > 0 && !setupOpen) preload_->setVault(phase == QLatin1String("encrypting") ? t("vault.overlay.encrypting") : t("vault.overlay.decrypting"), done, total);
-    if (total > 0 && !preload_->isVisible() && !vaultRefresh_.isActive()) vaultRefresh_.start();
+    // Duplicates are listed by names the pass is changing; the review opens again after it.
+    if (duplicatesVisible()) showDuplicates(false);
+    dupButton_->hide();
+    // The processing screen appears after a 500ms grace period so tiny operations never flash. Encryption and its
+    // removal started from settings block the room however small; a pass sealing files that were added (an import,
+    // a copy in the file manager, leftovers after an unlock) blocks only from kScreenMinimumWork files on, and the
+    // import's own toast reports it otherwise. The screen waits for the setup dialog to close so the recovery key
+    // remains visible.
+    const bool quiet = phase == QLatin1String("encrypting") && !vaultToast_;
+    if (total > 0 && !setupOpen()) preload_->setVault(phase == QLatin1String("encrypting") ? t("vault.overlay.encrypting") : t("vault.overlay.decrypting"), done, total, quiet);
+    // A long pass shows its progress in the gallery; a quiet one would reset the list (and the selection) every time.
+    if (total > 0 && !quiet && !preload_->isVisible() && !vaultRefresh_.isActive()) vaultRefresh_.start();
     return;
   }
-  vaultPass_ = false;
+  const bool wasPass = std::exchange(vaultPass_, false);
+  // A report closes every pass scheduled before its number: their toasts settle now, later ones wait.
+  const int report = o.value(QLatin1String("report")).toInt();
+  vaultReport_ = qMax(vaultReport_, report);
+  vaultPhase_ = phase;
+  vaultError_ = o.value(QLatin1String("error")).toString();
   preload_->finishVault();
   vaultRefresh_.stop();
   if ((reconcileRoot_ || !reconcileAlbums_.isEmpty()) && !reconcileTimer_.isActive()) reconcileTimer_.start(250);
-  const int toast = std::exchange(vaultToast_, 0);
-  const auto sealed = std::exchange(sealToasts_, {});
-  const auto finish = [this](int id, ToastHost::Kind kind, const QString &text, const QByteArray &icon) {
-    const int shown = id ? toasts_->update(id, kind, text) : toasts_->show(kind, text);
-    if (!icon.isEmpty()) toasts_->setIcon(shown, icon);
-  };
-  if (phase == QLatin1String("incomplete")) {
-    const QString text = t("security.toast.incomplete", {{"error", o.value(QLatin1String("error")).toString()}});
-    // The files were added; the error is said once.
-    finish(toast, ToastHost::Error, text, {});
-    for (const auto &[id, added] : sealed) finish(id, ToastHost::Success, added, {});
-  } else if (phase == QLatin1String("decrypted")) {
-    finish(toast, ToastHost::Success, t("security.toast.decrypted"), "lock-open");
-  } else if (phase == QLatin1String("encrypted")) {
-    // A pass after an unlock or an import ends without a toast of its own.
-    if (toast) finish(toast, ToastHost::Success, t("security.toast.encrypted"), "lock");
-    for (const auto &[id, added] : sealed) finish(id, ToastHost::Success, added, "lock");
+  if (vaultToast_ && report > vaultToastAfter_) settleVaultToast(phase, vaultError_);
+  else if (!vaultToast_ && phase == QLatin1String("incomplete")) showToast(1, t("security.toast.incomplete", {{"error", vaultError_}}));
+  for (qsizetype i = 0; i < sealToasts_.size();) {
+    if (sealToasts_[i].after < report) settleSeal(sealToasts_.takeAt(i), phase);
+    else i++;
   }
   // Decrypted files are plain again: the root opens as an ordinary one, on the same album.
-  if (phase == QLatin1String("decrypted")) openRoot(root, model_.album);
-  // Encrypted ones have new names and previews on disk: the room lists them again where it is.
-  else if (total > 0) afterMutation({}, {});
+  if (phase == QLatin1String("decrypted")) return void(openRoot(root, model_.album));
+  // Sealed files have new names and previews on disk: the room lists them again where it is, and a viewer left on a
+  // name that is gone closes.
+  if (total > 0 || wasPass) afterMutation({}, [this] {
+    if (viewer_->isOpen() && previewItems_.isEmpty() && !QFileInfo::exists(viewer_->currentPath())) viewer_->closeViewer();
+  });
 }
 void MainWindow::confirmExport(std::function<void()> proceed) {
   if (exportAllowed_) return proceed();
@@ -2567,7 +2706,7 @@ std::optional<QList<QUrl>> MainWindow::exportUrls(const QVector<MediaItem> &item
   QList<QUrl> urls;
   QString error;
   for (const MediaItem &item : items) {
-    const QString copy = SecureMedia::isSealed(item.path()) ? SecureMedia::exportCopy(item.path(), item.label(), &error) : item.path();
+    const QString copy = SecureMedia::exportCopy(item.path(), item.label(), &error);
     if (!copy.isEmpty()) urls << QUrl::fromLocalFile(copy);
   }
   if (!error.isEmpty()) showToast(1, error);

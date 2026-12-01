@@ -170,7 +170,7 @@ void QaDriver::handle(const QJsonObject &c) {
   auto *clock = new QElapsedTimer;
   clock->start();
   auto ms = [clock] { return clock->nsecsElapsed() / 1e6; };
-  auto str = [&c](const char *key) { return c.value(QLatin1String(key)).toString(); };
+  auto str = [c](const char *key) { return c.value(QLatin1String(key)).toString(); };
   if (op == QLatin1String("ping")) {
     reply(id, QJsonObject{{QStringLiteral("variant"), QStringLiteral("qt")}});
   } else if (op == QLatin1String("fonts")) {

@@ -5,14 +5,29 @@
 # ROOM237_CORE_SOURCES; cmake and ninja on PATH. ROOM237_QA=1 builds the test variant with the QA driver (qt/tests).
 set -euo pipefail
 OUT=$1; SRC=${ROOM237_SOURCE:?}/qt; VERSION=$(cat "$SRC/VERSION"); QT=${ROOM237_QT_LINUX:?}; DEPS=${ROOM237_DEPS:?}
-BUILD=${ROOM237_BUILD_CACHE:?}; JOBS=${ROOM237_BUILD_JOBS:-6}
+BUILD=${ROOM237_BUILD_CACHE:?}
+DEFAULT_JOBS=$(( ($(nproc 2>/dev/null || echo 2)) / 2 ))
+[ "$DEFAULT_JOBS" -lt 1 ] && DEFAULT_JOBS=1
+[ "$DEFAULT_JOBS" -gt 3 ] && DEFAULT_JOBS=3
+JOBS=${ROOM237_BUILD_JOBS:-$DEFAULT_JOBS}
+LOAD=${ROOM237_BUILD_LOAD:-$JOBS}
 export ROOM237_VERSION="$VERSION"
 QA_CMAKE=(-DROOM237_QA=OFF); QA_SUFFIX=
 if [ "${ROOM237_QA:-0}" = 1 ]; then
   QA_CMAKE=(-DROOM237_QA=ON); QA_SUFFIX=-qa
 fi
-cmake -S "$SRC/app" -B "$BUILD/qt-$VERSION$QA_SUFFIX" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$QT" -DROOM237_CORE_SOURCES="${ROOM237_CORE_SOURCES:-}" -DROOM237_UPDATE_PUBKEY="${ROOM237_UPDATE_PUBKEY:-}" "${QA_CMAKE[@]}"
-cmake --build "$BUILD/qt-$VERSION$QA_SUFFIX" -j "$JOBS"
+MEM_FLAGS="-O3 -DNDEBUG --param ggc-min-expand=20 --param ggc-min-heapsize=65536"
+cmake -S "$SRC/app" -B "$BUILD/qt-$VERSION$QA_SUFFIX" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_FLAGS_RELEASE="$MEM_FLAGS" \
+  -DCMAKE_CXX_FLAGS_RELEASE="$MEM_FLAGS" \
+  -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-keep-memory -Wl,--reduce-memory-overheads" \
+  -DCMAKE_PREFIX_PATH="$QT" \
+  -DROOM237_CORE_SOURCES="${ROOM237_CORE_SOURCES:-}" \
+  -DROOM237_UPDATE_PUBKEY="${ROOM237_UPDATE_PUBKEY:-}" \
+  "${QA_CMAKE[@]}"
+(ionice -c 3 -p $$ 2>/dev/null || true)
+nice -n 15 cmake --build "$BUILD/qt-$VERSION$QA_SUFFIX" -j "$JOBS" -- -l "$LOAD"
 STAGE=$OUT/stage/room237
 [ ! -e "$OUT/stage" ] || { echo "Refusing to replace $OUT/stage" >&2; exit 2; }; mkdir -p "$STAGE/lib" "$STAGE/plugins" "$STAGE/licenses"
 cp "$BUILD/qt-$VERSION$QA_SUFFIX/room237" "$STAGE/room237"

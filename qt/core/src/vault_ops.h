@@ -1,6 +1,7 @@
 #pragma once
 // Commands of security hardening: set up, unlock, lock, encrypt and decrypt a root.
 #include <QJsonObject>
+#include <optional>
 #include <QString>
 
 namespace core::vault_ops {
@@ -22,10 +23,25 @@ void lockAll();
 // to settle, and wipes all keys and password-derived secrets in memory. Safe to call on app exit (Cmd+Q).
 void shutdown();
 // Encrypts every plain media file of the root; resumes after a crash. Runs in the background and reports
-// "vault-progress" events. Files that appear later are encrypted by the next pass.
-void encrypt(const QString &root);
+// "vault-progress" events. Files that appear later are encrypted by the next pass; a file changed in the last few
+// seconds, possibly still being written, is taken once it has settled. The closing event of a chain of
+// passes ("encrypted", "decrypted", "incomplete") carries "report", a number that grows per root; it is sent only once
+// no further pass is queued. Returns the number of the last report when the pass was scheduled: the end of this one is
+// reported under a greater number. Empty when nothing was scheduled (a removal of the encryption is running).
+std::optional<int> encrypt(const QString &root);
 // Restores every file of the root to its original name and content and removes the vault.
-void decrypt(const QString &root);
+std::optional<int> decrypt(const QString &root);
+// Files are about to be added: an encryption pass running now is followed by another one instead of reporting, so its
+// final check does not find them plain and call the pass incomplete. Starts nothing.
+void expectArrivals(const QString &root);
+// An import copies files into the unlocked root: a lock meanwhile waits for it. False when the root is locked or its
+// lock is pending; nothing may be copied in then.
+bool beginArrivals(const QString &root);
+// Paths an import published whole: a pass seals them without waiting for them to settle. Call before scheduling it.
+void markPublished(const QStringList &files);
+// The import ended. Call after the pass for its files was scheduled, so a lock that waited for the import hands the
+// keys to that pass.
+void endArrivals(const QString &root);
 // Tests synchronize destruction/restart with release of the pass's handles, after its final progress notification.
 bool backgroundPassActive(const QString &root);
 bool anyBackgroundPassActive();

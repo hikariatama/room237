@@ -35,6 +35,7 @@ process speaks JSON lines on stdin/stdout. `Room237 --qa-core-server --profile D
 | `test_listing_order.py` | `APP_BUNDLE_OR_DIR WORK` | late or stale core listings never replace newer ones |
 | `test_formats.py` | `APP FIXTURES EXPECTED_JSON WORK [--encrypted]` | thumbnails, sizes and viewer for every format; `--encrypted` checks them in an encrypted root |
 | `test_hardening.py` | `APP WORK` | security hardening: setup, recovery key, lock and unlock, decoy password, copies for other apps, nested folder, removal |
+| `test_vault_flows.py` | `APP WORK` | an encrypted root: added files sealed without the processing screen and reported once sealed, locking (also from the decoy) shows the unlock screen and never the lock screen, a lock during an import leaves nothing plain; removal finishing after a lock keeps the gallery closed |
 | `test_processing.py` | `APP WORK` | the processing screen covers the room during indexing and encryption, takes clicks and shortcuts, saves worker counts |
 | `test_functional.py` | `APP FIXTURES WORK` | albums, favorites, selection, clipboard import, move, delete, dates, viewer, duplicates, external changes |
 | `test_near_duplicates.py` | `APP WORK` | near-duplicate precision and recall against ground truth |

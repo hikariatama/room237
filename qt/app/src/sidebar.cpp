@@ -240,10 +240,11 @@ void AlbumTree::loadIcon(const QString &thumb) {
   iconsLoading_.insert(thumb);
   const qreal ratio = devicePixelRatioF();
   const int side = qRound(28 * ratio);
-  iconPool_.start([this, thumb, side, ratio] {
+  iconPool_.start([this, thumb, side, ratio, epoch = iconEpoch_] {
     // Album covers stay blurred: the sidebar is always on screen, the photos are not.
     QImage image = Theme::blurred(decodeThumbnail(thumb, side), 3 * ratio);
-    QMetaObject::invokeMethod(this, [this, thumb, image = std::move(image)] {
+    QMetaObject::invokeMethod(this, [this, thumb, epoch, image = std::move(image)] {
+      if (epoch != iconEpoch_) return;
       iconsLoading_.remove(thumb);
       icons_.insert(thumb, image);
       viewport()->update();
