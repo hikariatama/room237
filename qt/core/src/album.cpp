@@ -15,8 +15,10 @@
 #include "thumb.h"
 #include "util.h"
 
+#include <QDir>
 #include <QFile>
 #include <QJsonArray>
+#include <QRegularExpression>
 #include <QSet>
 #include <thread>
 
