@@ -109,7 +109,9 @@ db::Connection open(const QString &root) {
   if (database.memory) {
     conn.executeBatch(QStringLiteral("PRAGMA cache_size=-8192; PRAGMA temp.cache_size=-4096; PRAGMA mmap_size=0;"));
   } else {
-    conn.executeBatch(QStringLiteral("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16384; PRAGMA temp.cache_size=-4096; PRAGMA mmap_size=0;"));
+    // Keep rollback journal mode: SQLite 3.51.1 has an AB-BA deadlock between unixLock/unixIsSharingShmNode
+    // and unixClose when concurrent threads close WAL-mode connections to the same file.
+    conn.executeBatch(QStringLiteral("PRAGMA synchronous=NORMAL; PRAGMA temp_store=FILE; PRAGMA cache_size=-16384; PRAGMA temp.cache_size=-4096; PRAGMA mmap_size=0;"));
   }
   bool needSchema = !existed;
   if (!needSchema) {
@@ -117,6 +119,8 @@ db::Connection open(const QString &root) {
     needSchema = !initializedSchemas.contains(database.path);
   }
   if (needSchema) {
+    if (!database.memory && existed && isFile(database.path + QStringLiteral("-wal")))
+      conn.executeBatch(QStringLiteral("PRAGMA journal_mode=DELETE;"));
     conn.executeBatch(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS media (album TEXT NOT NULL, name TEXT NOT NULL, meta TEXT NOT NULL, favorite INTEGER NOT NULL, added INTEGER NOT NULL, shoot INTEGER NOT NULL, blur_preview TEXT, seen INTEGER NOT NULL DEFAULT 0, label TEXT, PRIMARY KEY(album,name));"
         "CREATE INDEX IF NOT EXISTS media_name ON media(album,name COLLATE NOCASE,name);"
