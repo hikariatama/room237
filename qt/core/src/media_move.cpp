@@ -351,7 +351,7 @@ void transferFile(const QString &staging, const FileRecord &file, const QString 
     expected = openedFileInfo(*opened);
     if (!expected.isFile || metadata::sourceRevisionFromInfo(expected) != file.revision) fail(QStringLiteral("Move source changed before claim"));
     checkpoint(rollback ? QStringLiteral("before_rollback_claim") : QStringLiteral("before_move_claim"));
-    source->claim(sourceName, *claim, "entry", expected, opened.get());
+    source->claim(sourceName, *claim, "entry", expected, opened.get(), {}, false);
     view->unpin(logicalSource);
   }
   if (!expected.isFile || metadata::sourceRevisionFromInfo(expected) != file.revision) fail(QStringLiteral("Move claim changed; preserving it"));
@@ -382,7 +382,6 @@ void transferFile(const QString &staging, const FileRecord &file, const QString 
     fail(QStringLiteral("Move publication changed; preserved with journal"));
   }
   FileAccess::current(to)->bindPublished(logicalTarget, opened, destination);
-  source->sync(); destination->sync(); claim->sync();
   parent->removeEmpty(path::fileName(claimPath), &*claim);
   view->unbindDirectory(claimPath);
   FileAccess::current(to)->releasePublished(logicalTarget);
@@ -705,7 +704,8 @@ void recoverAlbumWithHook(const QString &requested, const std::function<void(con
         if (!openFile(file, eventsPath, QIODevice::ReadWrite | QIODevice::Unbuffered)) fail(file.errorString());
         if (!file.resize(valid)) fail(file.errorString());
         file.seek(valid);
-        if (file.write("\"RolledBack\"\n") != 13) fail(file.errorString());
+        const QByteArray settledBytes = eventBytes(staging, QByteArrayLiteral("\"RolledBack\""), true) + '\n';
+        if (file.write(settledBytes) != settledBytes.size()) fail(file.errorString());
         syncHandle(file);
         checkpoint(QStringLiteral("move_recovery_settled"));
       }

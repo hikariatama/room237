@@ -11,11 +11,8 @@
 #include "util.h"
 
 #include <QCryptographicHash>
-#include <QFuture>
 #include <QHash>
 #include <QSet>
-#include <QThreadPool>
-#include <QtConcurrent>
 #include <algorithm>
 #include <atomic>
 #include <list>
@@ -142,23 +139,35 @@ struct Item {
 std::vector<Item> inventory(const QString &dir, quint64 id) {
   QStringList names;
   const QSet<QString> hidden = metadata::hiddenHeicNames(dir);
+  const QString dbPath = metadata::albumMetaPath(dir);
+  album_db::Rows rows;
+  if (isFile(dbPath)) {
+    try {
+      rows = album_db::readAllFiles(dbPath);
+    } catch (const Error &) {
+    }
+  }
   for (const DirEntry &file : readDir(dir)) {
     check(id);
-    if (!file.isFile || !metadata::isImageMedia(dir, file.name) || hidden.contains(file.name)) continue;
+    if (!file.isFile || hidden.contains(file.name)) continue;
+    const auto it = rows.constFind(file.name);
+    const std::optional<FileMetaEntry> entry = it != rows.cend() ? std::optional<FileMetaEntry>(*it) : std::nullopt;
+    if (!metadata::isImageMediaFromEntry(file.name, entry)) continue;
     names << file.name;
   }
   // Stamps are read on a small pool: on network and external volumes each stat is a round trip.
-  QThreadPool pool;
-  pool.setMaxThreadCount(8);
-  const QList<std::optional<Item>> items = QtConcurrent::blockingMapped(&pool, names, [&](const QString &name) -> std::optional<Item> {
-    if (request.load(std::memory_order_relaxed) != id) return std::nullopt;
+  std::vector<std::optional<Item>> items(size_t(names.size()));
+  parallelFor(size_t(names.size()), 8, [&](size_t i) {
+    if (request.load(std::memory_order_relaxed) != id) return;
+    const QString &name = names[qsizetype(i)];
     const auto [source, preview] = metadata::mediaRevisionParts(path::join(dir, name));
-    return Item{name, source, source + QLatin1Char('-') + preview};
+    items[i] = Item{name, source, source + QLatin1Char('-') + preview};
   });
   check(id);
   std::vector<Item> out;
-  for (const auto &item : items)
-    if (item) out.push_back(*item);
+  out.reserve(items.size());
+  for (auto &item : items)
+    if (item) out.push_back(std::move(*item));
   return out;
 }
 
@@ -261,7 +270,7 @@ void verifyCandidates(db::Connection &conn, HashBlocks &cache, const quint64 *bi
     const size_t block = size_t(ids[first]) / files;
     size_t end = first + 1;
     while (end < ids.size() && size_t(ids[end]) / files == block) ++end;
-    const std::vector<quint64> hashes = cache.get(conn, block);
+    const std::vector<quint64> &hashes = cache.get(conn, block);
     for (size_t i = first; i < end; ++i) {
       const size_t offset = (size_t(ids[i]) % files) * words;
       if (offset + words > hashes.size()) fail(QStringLiteral("Invalid MIH candidate ID"));
@@ -489,11 +498,13 @@ public:
     }
     Index index;
     index.plan_ = plan;
+    index.partMasks_.reserve(plan.parts.size());
     for (size_t part = 0; part < plan.parts.size(); ++part) {
       db::Statement stmt = conn.prepare(QStringLiteral("SELECT data FROM mih_directories WHERE part=?1"));
       stmt.bind(1, qint64(part));
       if (!stmt.step()) fail(QStringLiteral("Query returned no rows"));
       index.directories_.push_back(decodeWords(stmt.blob(0)));
+      index.partMasks_.push_back(masks(plan.parts[part].bits, plan.parts[part].radius));
     }
     return index;
   }
@@ -504,14 +515,17 @@ public:
       ++fallbacks;
       return std::nullopt;
     }
-    conn.execute(QStringLiteral("DELETE FROM mih_candidates"));
+    if (needsClear_) {
+      conn.execute(QStringLiteral("DELETE FROM mih_candidates"));
+      needsClear_ = false;
+    }
     Collector collector;
     quint64 hits = 0;
     const quint64 budget = before / 2;
     for (size_t part = 0; part < plan_.parts.size(); ++part) {
       const Part &p = plan_.parts[part];
       const quint16 value = extract(bits, p);
-      for (quint16 mask : masks(p.bits, p.radius)) {
+      for (quint16 mask : partMasks_[part]) {
         if (probes % 32 == 0) cancel();
         ++probes;
         const size_t key = size_t(value ^ mask);
@@ -530,9 +544,9 @@ public:
           const size_t offset = size_t(position % kPostingIds);
           if (offset >= ids.size()) fail(QStringLiteral("Invalid MIH posting range"));
           const size_t length = size_t(std::min<quint64>(end - position, ids.size() - offset));
-          const std::vector<quint64> slice(ids.begin() + std::ptrdiff_t(offset), ids.begin() + std::ptrdiff_t(offset + length));
           bool finished = false;
-          for (quint64 member : slice) {
+          for (size_t k = 0; k < length; ++k) {
+            const quint64 member = ids[offset + k];
             if (member >= before) {
               finished = true;
               break;
@@ -541,6 +555,7 @@ public:
             if (hits % 256 == 0) cancel();
             if (hits > budget) {
               ++fallbacks;
+              needsClear_ = true;
               return std::nullopt;
             }
             collector.push(conn, member);
@@ -550,13 +565,17 @@ public:
         }
       }
     }
-    return collector.finish(conn);
+    Candidates result = collector.finish(conn);
+    if (result.disk) needsClear_ = true;
+    return result;
   }
 
   quint64 probes = 0, fallbacks = 0;
 private:
   Plan plan_;
   std::vector<std::vector<quint64>> directories_;
+  std::vector<std::vector<quint16>> partMasks_;
+  bool needsClear_ = false;
   Pages<std::pair<size_t, quint64>, PairHash> postings_ {kPostingPages};
 };
 }  // namespace mih
@@ -701,13 +720,17 @@ CachedIndex build(const QString &dir, const AdvancedSettings &settings, quint64 
     const bool haveIgnores = queryBool(conn, QStringLiteral("SELECT EXISTS(SELECT 1 FROM ignored)"));
     conn.executeBatch(QStringLiteral("INSERT OR IGNORE INTO restricted SELECT a FROM ignored; INSERT OR IGNORE INTO restricted SELECT b FROM ignored;"));
     // Inventory is streamed into disk storage before the deterministic ordered scan.
+    const album_db::Rows albumRows = album_db::readAllFiles(path::join(service, QStringLiteral("album.sqlite")));
     {
       db::Transaction tx(conn);
       const QSet<QString> hidden = metadata::hiddenHeicNames(dir);
       db::Statement insert = conn.prepare(QStringLiteral("INSERT INTO nodes(name,root) VALUES(?1,?1)"));
       for (const DirEntry &file : readDir(dir)) {
         check(id);
-        if (file.isFile && metadata::isImageMedia(dir, file.name) && !hidden.contains(file.name)) {
+        if (!file.isFile || hidden.contains(file.name)) continue;
+        const auto rowIt = albumRows.constFind(file.name);
+        const std::optional<FileMetaEntry> entry = rowIt != albumRows.cend() ? std::optional<FileMetaEntry>(*rowIt) : std::nullopt;
+        if (metadata::isImageMediaFromEntry(file.name, entry)) {
           insert.reset();
           insert.bind(1, file.name).execute();
         }
@@ -717,12 +740,10 @@ CachedIndex build(const QString &dir, const AdvancedSettings &settings, quint64 
     conn.executeBatch(QStringLiteral("INSERT INTO components SELECT name,EXISTS(SELECT 1 FROM restricted r WHERE r.name=nodes.name) FROM nodes;"));
     const HashConfig config = settings.hashConfig();
     const size_t words = config.bits / 64;
-    album_db::FileReader reader(path::join(service, QStringLiteral("album.sqlite")));
     QString last;
     size_t count = 0;
     QByteArray packed;
-    QThreadPool hashPool;
-    hashPool.setMaxThreadCount(int(std::clamp<quint32>(settings.preload.hashWorkers, 1, 8)));
+    const size_t hashThreads = std::clamp<size_t>(settings.preload.hashWorkers, 1, 16);
     // First stream the cached/computed hashes into compact disk blocks. IDs follow filename order so exclusions retain
     // the previous merge order.
     for (;;) {
@@ -735,29 +756,33 @@ CachedIndex build(const QString &dir, const AdvancedSettings &settings, quint64 
       }
       if (names.isEmpty()) break;
       std::vector<std::optional<FileMetaEntry>> entries;
+      entries.reserve(size_t(names.size()));
       for (const QString &name : names) {
         check(id);
-        entries.push_back(reader.get(name));
+        const auto rowIt = albumRows.constFind(name);
+        entries.push_back(rowIt != albumRows.cend() ? std::optional<FileMetaEntry>(*rowIt) : std::nullopt);
       }
       // Missing hashes decode originals or previews; run those concurrently (decoders stay bounded by DecodePermit).
-      QList<int> indexes;
-      for (int i = 0; i < names.size(); ++i) indexes << i;
-      const QList<std::pair<std::optional<Bits>, QString>> computed = QtConcurrent::blockingMapped(&hashPool, indexes, [&](int i) -> std::pair<std::optional<Bits>, QString> {
-        if (request.load(std::memory_order_relaxed) != id) return {std::nullopt, QString()};
-        const QString file = path::join(dir, names[i]);
-        std::optional<Bits> bits;
-        try {
-          bits = computeHashFromEntry(file, config, settings, entries[size_t(i)]);
-        } catch (const std::exception &) {
-        }
-        // Hashing can create the preview; take the stamp afterwards.
-        return {bits, metadata::mediaRevision(file)};
-      });
+      std::vector<std::pair<std::optional<Bits>, QString>> computed(size_t(names.size()));
+      {
+        metadata::BackgroundMetadataWrites batched;
+        parallelFor(size_t(names.size()), hashThreads, [&](size_t i) {
+          if (request.load(std::memory_order_relaxed) != id) return;
+          const QString file = path::join(dir, names[qsizetype(i)]);
+          std::optional<Bits> bits;
+          try {
+            bits = computeHashFromEntry(file, config, settings, entries[i]);
+          } catch (const std::exception &) {
+          }
+          // Hashing can create the preview; take the stamp afterwards.
+          computed[i] = {std::move(bits), metadata::mediaRevision(file)};
+        });
+      }
       check(id);
       db::Transaction tx(conn);
       for (int i = 0; i < names.size(); ++i) {
         last = names[i];
-        const auto &[bits, revision] = computed[i];
+        const auto &[bits, revision] = computed[size_t(i)];
         if (!bits || bits->size() != words) {
           conn.execute(QStringLiteral("UPDATE nodes SET revision=?1 WHERE name=?2"), {revision, names[i]});
           continue;
@@ -860,7 +885,7 @@ CachedIndex build(const QString &dir, const AdvancedSettings &settings, quint64 
         }
         for (size_t previousBlock = 0; previousBlock <= block; ++previousBlock) {
           check(id);
-          const std::vector<quint64> hashes = cache.get(conn, previousBlock);
+          const std::vector<quint64> &hashes = cache.get(conn, previousBlock);
           const size_t limit = previousBlock == block ? member % cache.files : hashes.size() / words;
           for (size_t offset = 0; offset < limit && (offset + 1) * words <= hashes.size(); ++offset) {
             if (offset % 256 == 0) check(id);
@@ -949,13 +974,17 @@ std::pair<db::Connection, std::shared_ptr<db::Connection>> checkedIndex(const QS
   return {std::move(conn), cached->keeper};
 }
 
-QJsonArray groupMembers(db::Connection &conn, const QString &dir, const QString &root, quint64 offset, qint64 limit) {
-  album_db::FileReader reader(path::join(dir, QStringLiteral(".room237-metadata/album.sqlite")));
+QJsonArray groupMembersWithReader(db::Connection &conn, const QString &dir, const QString &root, quint64 offset, qint64 limit, album_db::FileReader &reader) {
   db::Statement stmt = conn.prepare(QStringLiteral("SELECT name,revision FROM nodes WHERE root=?1 ORDER BY name LIMIT ?2 OFFSET ?3"));
   stmt.bind(1, root).bind(2, limit).bind(3, integer(offset));
   QJsonArray items;
   while (stmt.step()) items.append(duplicateEntry(dir, stmt.text(0), stmt.text(1), reader).toJson());
   return items;
+}
+
+QJsonArray groupMembers(db::Connection &conn, const QString &dir, const QString &root, quint64 offset, qint64 limit) {
+  album_db::FileReader reader(path::join(dir, QStringLiteral(".room237-metadata/album.sqlite")));
+  return groupMembersWithReader(conn, dir, root, offset, limit, reader);
 }
 
 QJsonObject readGroups(db::Connection &conn, const QString &dir, quint64 offset) {
@@ -974,7 +1003,10 @@ QJsonObject readGroups(db::Connection &conn, const QString &dir, quint64 offset)
   std::vector<std::pair<QString, qint64>> rows;
   while (stmt.step()) rows.emplace_back(stmt.text(0), stmt.integer(1));
   QJsonArray groups;
-  for (const auto &[root, count] : rows) groups.append(QJsonObject{{QStringLiteral("root"), root}, {QStringLiteral("count"), count}, {QStringLiteral("items"), groupMembers(conn, dir, root, 0, 6)}});
+  if (!rows.empty()) {
+    album_db::FileReader reader(path::join(dir, QStringLiteral(".room237-metadata/album.sqlite")));
+    for (const auto &[root, count] : rows) groups.append(QJsonObject{{QStringLiteral("root"), root}, {QStringLiteral("count"), count}, {QStringLiteral("items"), groupMembersWithReader(conn, dir, root, 0, 6, reader)}});
+  }
   return {{QStringLiteral("groups"), groups}, {QStringLiteral("total"), total}, {QStringLiteral("filesTotal"), filesTotal}, {QStringLiteral("offset"), qint64(clamped)}, {QStringLiteral("signature"), signature}};
 }
 }  // namespace

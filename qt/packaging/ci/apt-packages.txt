@@ -36,6 +36,7 @@ libxcb-xkb1
 libxkbcommon-dev
 libxkbcommon-x11-0
 libxrandr2
+nasm
 nsis
 patchelf
 pkg-config
@@ -46,4 +47,5 @@ xauth
 xvfb
 xz-utils
 zip
+zlib1g-dev
 zsh

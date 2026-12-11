@@ -7,8 +7,7 @@ import dmgbuild
 app, banner, out, volume = sys.argv[1:5]
 name = Path(app).name
 settings = {
-    "format": "UDZO",
-    "compression_level": 9,
+    "format": "ULMO",
     "filesystem": "HFS+",
     "files": [app],
     "symlinks": {"Applications": "/Applications"},

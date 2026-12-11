@@ -22,7 +22,7 @@ case $TARGET in
     mkdir -p "$ROOT/banner"
     python "$REPO/qt/packaging/macos/make_banner.py" "$REPO/qt/packaging/macos/dmg-background.png" "$ROOT/banner/background"
     "$REPO/qt/packaging/release_all.sh" "${args[@]}" --platform macos --arch "$arch" --banner "$ROOT/banner/background.tiff" \
-      "--ffmpeg-$arch" "$ROOT/deps/ffmpeg/ffmpeg-macos-$arch"
+      "--ffmpeg-$arch" "$ROOT/deps/ffmpeg-minimal/bin/ffmpeg"
     platform=macos ;;
   linux)
     "$REPO/qt/packaging/release_all.sh" "${args[@]}" --platform linux --linux-qt "$ROOT/deps/qt-linux" --deps "$ROOT/deps/linux-deps"
@@ -35,11 +35,9 @@ esac
 
 status=0
 if [[ $TARGET != windows ]]; then
-  # Unit tests of the core on the build host, with the pinned ffmpeg on PATH (Linux reads media through it).
+  # Unit tests of the core on the build host, with the pinned minimal ffmpeg on PATH.
   qt_prefix=${QT_ROOT:-$ROOT/deps/qt-linux}
-  if [[ $TARGET == linux ]]; then ffmpeg_bin=$ROOT/deps/linux-deps/ffmpeg-linux-x86_64; else ffmpeg_bin=$ROOT/deps/ffmpeg/ffmpeg-$TARGET; fi
-  ffmpeg_dir=$ROOT/cache/core-test-bin
-  mkdir -p "$ffmpeg_dir"; ln -sf "$ffmpeg_bin" "$ffmpeg_dir/ffmpeg"
+  ffmpeg_dir=$ROOT/deps/ffmpeg-minimal/bin
   if [[ $TARGET == linux ]]; then
     default_jobs=$(( ($(nproc 2>/dev/null || echo 2)) / 2 ))
     (( default_jobs < 1 )) && default_jobs=1

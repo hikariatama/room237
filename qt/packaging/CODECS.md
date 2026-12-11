@@ -6,9 +6,9 @@
 | GIF | Qt `qgif` | Qt `qgif` |
 | JPEG | Qt `qjpeg` | Qt `qjpeg` |
 | AVIF, HEIC, HEIF | ImageIO; bundled `ffmpeg` if ImageIO fails | bundled `ffmpeg`, RGBA PNG over a pipe; no `qheif` needed |
-| MOV, AVI, WebM and other video | Qt Multimedia: FFmpeg plugin and bundled libav*; available native backends stay in the package | Qt Multimedia: FFmpeg plugin and bundled libav* |
-| AV1 video | Thumbnail: bundled `ffmpeg` (dav1d). The viewer shows no picture and no error: Qt Multimedia's libav* is built without dav1d | Linux: same; Windows: not tested |
-| Thumbnails | Core: ImageIO/libwebp where supported, otherwise bundled `ffmpeg` | Core: bundled `ffmpeg` |
+| MOV, AVI, WebM and other video | Qt Multimedia: FFmpeg plugin and unified minimal libav* | Qt Multimedia: FFmpeg plugin and unified minimal libav* |
+| AV1 video | Thumbnail and viewer playback: unified minimal FFmpeg 7.1.5 + dav1d | Linux/Windows: unified minimal FFmpeg 7.1.5 + dav1d |
+| Thumbnails | Core: ImageIO/libwebp where supported, otherwise bundled `ffmpeg` (PAM pipe + in-process libwebp) | Core: Qt/libwebp where supported, otherwise bundled `ffmpeg` (PAM pipe + in-process libwebp) |
 
 The table describes the code paths (`thumbs.cpp`, `platform_mac.mm`, `core/src/native_image_mac.mm`), not test results.
 `verify_packages.py --fixtures …` decodes the synthetic corpus with the packaged `ffmpeg` CLI, including the

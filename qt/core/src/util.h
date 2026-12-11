@@ -3,8 +3,12 @@
 
 #include <QIODevice>
 #include <QStringList>
+#include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <thread>
+#include <vector>
 
 namespace core {
 
@@ -71,5 +75,34 @@ int ffmpegTimeoutMs();
 void setLowPriorityCurrentThread();
 QString fileManagerName();
 QString canonicalizeDirectory(const QString &directory);
+
+inline size_t defaultParallelism(size_t minWorkers = 4, size_t maxWorkers = 16) {
+  const unsigned hw = std::thread::hardware_concurrency();
+  return std::clamp<size_t>(hw ? size_t(hw) : minWorkers, minWorkers, maxWorkers);
+}
+
+// Lightweight parallel-for without QtConcurrent; runs inline for <= 1 item or 1 worker.
+template <typename Fn>
+void parallelFor(size_t count, size_t maxWorkers, Fn &&fn) {
+  if (count == 0) return;
+  const size_t workers = std::min(count, std::max<size_t>(1, maxWorkers));
+  if (workers <= 1) {
+    for (size_t i = 0; i < count; ++i) fn(i);
+    return;
+  }
+  std::atomic<size_t> next{0};
+  std::vector<std::thread> pool;
+  pool.reserve(workers - 1);
+  auto run = [&] {
+    for (;;) {
+      const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= count) break;
+      fn(idx);
+    }
+  };
+  for (size_t t = 1; t < workers; ++t) pool.emplace_back(run);
+  run();
+  for (std::thread &t : pool) t.join();
+}
 
 }  // namespace core

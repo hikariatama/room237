@@ -2572,6 +2572,59 @@ private Q_SLOTS:
     for (int i = 0; i < 6; ++i) QCOMPARE(readAll(path::join(root, QStringLiteral("p%1.png").arg(i))), bytes[size_t(i)]);
   }
 
+  void fileAccessInfoHandlesTrailingSlashesAndNonRegularOpens() {
+    QTemporaryDir fixture;
+    const QString root = real(fixture);
+    const QString file = image(root, QStringLiteral("one.png"), qRgb(10, 20, 30));
+    FileAccess access(QStringList{root});
+    QVERIFY(access.info(root + QLatin1Char('/')).isDir);
+    QVERIFY(access.info(root + QStringLiteral("/.")).isDir);
+    QVERIFY(access.info(file).isFile);
+    // Reading a directory through vault::isEncryptedFile must return false instead of throwing.
+    QVERIFY(!vault::isEncryptedFile(root));
+  }
+
+  void vaultSubsetAndMoveRollbackStayEncrypted() {
+    QTemporaryDir fixture;
+    const QString root = real(fixture);
+    const QString a = path::join(root, QStringLiteral("A"));
+    const QString b = path::join(root, QStringLiteral("B"));
+    createDir(a);
+    createDir(b);
+    for (int i = 0; i < 5; ++i) image(a, QStringLiteral("img%1.png").arg(i), qRgb(i * 40, 30, 60));
+    {
+      ProgressWatch progress;
+      vault_ops::setup(root, QStringLiteral("long password"), {QStringLiteral("test")}, {}, {}, {});
+      QCOMPARE(progress.wait({QStringLiteral("encrypted"), QStringLiteral("incomplete")}), QStringLiteral("encrypted"));
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(!vault_ops::backgroundPassActive(root), 5000);
+    const QString suffix = QLatin1Char('.') + vault::kExtension;
+    QStringList sealedNames;
+    for (const QString &name : QDir(a).entryList(QDir::Files))
+      if (name.endsWith(suffix)) sealedNames << name;
+    QCOMPARE(sealedNames.size(), 5);
+    metadata::setMediaFavorite(path::join(a, sealedNames[0]), true);
+    metadata::setMediaFavorite(path::join(a, sealedNames[2]), true);
+    // album_db::subset must decrypt and return only the requested keys in one pass.
+    const auto sub = album_db::subset(metadata::albumMetaPath(a), {sealedNames[0], sealedNames[2], QStringLiteral("missing.r237")}, true);
+    QCOMPARE(int(sub.files.size()), 2);
+    QVERIFY(sub.files.contains(sealedNames[0]));
+    QVERIFY(sub.files.contains(sealedNames[2]));
+    // Simulate a crash mid-move before commit inside an encrypted vault: recovery rolls back and seals the RolledBack event.
+    {
+      auto journal = media_move::MoveJournal::create(a, b);
+      const QString srcFile = path::join(a, sealedNames[0]);
+      media_move::FileRecord record{sealedNames[0], sealedNames[0], *metadata::sourceRevision(srcFile)};
+      journal->recordFiles({record});
+      journal->moveFile(record, [](const QString &) {});
+    }
+    // First recovery rolls back and writes the RolledBack journal event; second recovery must parse it cleanly.
+    media_move::recoverAlbum(a);
+    media_move::recoverAlbum(a);
+    QVERIFY(exists(path::join(a, sealedNames[0])));
+    vault_ops::lock(root);
+  }
+
 private:
   std::unique_ptr<QTemporaryDir> profile_;
 };

@@ -59,8 +59,9 @@ int decoders = 0;
 }  // namespace
 
 DecodePermit::DecodePermit() {
+  static const int limit = int(defaultParallelism(4, 16));
   std::unique_lock lock(decodeMutex);
-  decodeAvailable.wait(lock, [] { return decoders < 4; });
+  decodeAvailable.wait(lock, [] { return decoders < limit; });
   ++decoders;
 }
 DecodePermit::~DecodePermit() {

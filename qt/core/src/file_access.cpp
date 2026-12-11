@@ -199,8 +199,8 @@ void FileAccess::observeDirectory(const QString &path) {
   const auto key = canonicalSpelling(path);
   auto [it, added] = state_->directoryIds.emplace(key, opened->identity());
   if (!added && it->second != opened->identity()) fail(QStringLiteral("Album identity changed during discovery"));
-  // Discovery retains identities, rather than one fd per album. Workers pin only their active album and ancestors.
-  directories_.erase(key);
+  // Keep a bounded cache of recently accessed directory handles to avoid re-descending on every SQLite/file open.
+  if (directories_.size() > 64) directories_.erase(key);
 }
 std::shared_ptr<QFile> FileAccess::open(const QString &path, QIODevice::OpenMode mode) {
   const QString key = canonicalSpelling(path);
@@ -287,17 +287,20 @@ void FileAccess::releaseReaders(const FileInfo &object) {
     }
 }
 FileInfo FileAccess::info(const QString &path, bool followLeaf) {
+  const QString clean = path::trimmed(path);
+  if (clean.isEmpty()) return {};
   for (const auto &[root, cap] : state_->roots)
-    if (path == root) { FileInfo result; result.exists = true; result.isDir = true; return result; }
-  if (!info(path::parent(path)).isDir) return {};
-  const auto named = directory(path::parent(path))->info(path::fileName(path), followLeaf);
-  const auto key = canonicalSpelling(path);
+    if (clean == path::trimmed(root)) { FileInfo result; result.exists = true; result.isDir = true; return result; }
+  const QString parent = path::parent(clean);
+  if (parent.isEmpty() || parent == clean || !info(parent).isDir) return {};
+  const auto named = directory(parent)->info(path::fileName(clean), followLeaf);
+  const auto key = canonicalSpelling(clean);
   for (auto *view = this; view && view->state_ == state_; view = view->previous_)
     if (const auto expected = view->published_.find(key); expected != view->published_.end()) {
       if (!named.exists || named.dev != expected->second.dev || named.ino != expected->second.ino) fail(QStringLiteral("Published file name changed"));
       break;
     }
-  if (auto file = pinned(path)) {
+  if (auto file = pinned(clean)) {
     if (!file->isOpen()) fail(QStringLiteral("Admitted file reader has already closed"));
     const auto opened = openedFileInfo(*file);
     if (!named.exists || named.dev != opened.dev || named.ino != opened.ino) fail(QStringLiteral("Admitted file name changed"));
@@ -329,9 +332,17 @@ std::vector<int> FileAccess::inheritedDecoderDescriptors() {
 }
 bool openFile(QFile &file, const QString &path, QIODevice::OpenMode mode) {
   if (auto *access = FileAccess::current(path)) {
-    if (!(mode & QIODevice::WriteOnly) && !access->pinned(path) && !access->info(path).exists) return false;
-    auto opened = access->open(path, mode);
-    return adopt(file, duplicate(opened->handle()), mode);
+    if (!(mode & QIODevice::WriteOnly) && !access->pinned(path)) {
+      const auto fi = access->info(path);
+      if (!fi.exists || !fi.isFile) return false;
+    }
+    try {
+      auto opened = access->open(path, mode);
+      return adopt(file, duplicate(opened->handle()), mode);
+    } catch (const Error &) {
+      if (!(mode & QIODevice::WriteOnly)) return false;
+      throw;
+    }
   }
   file.setFileName(path);
   return file.open(mode);

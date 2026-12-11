@@ -111,6 +111,8 @@ void GalleryModel::reload(std::function<void()> done, bool keepPages, bool inven
     total_ = 0;
     pages_.clear();
     ages_.clear();
+    geometry_.clear();
+    geometryVersion_ = -1;
     emit reset();
     if (done) done();
     return;
@@ -208,6 +210,9 @@ void GalleryModel::refreshInPlace() {
 void GalleryModel::setRoot(const QString &path) {
   root = path;
   rootGeneration_++;
+  geometry_.clear();
+  geometryVersion_ = -1;
+  blurs_.clear();
 }
 void GalleryModel::refreshAlbums(std::function<void()> done, int retries) {
   const int asked = rootGeneration_, listing = ++listingsStarted_;
@@ -303,7 +308,9 @@ MediaItem GalleryModel::itemFromGeometry(int index) const {
   return m;
 }
 void GalleryModel::refreshFavoriteCount(std::function<void()> done) {
-  core_->call(QStringLiteral("favorite_counts"), {{QStringLiteral("rootDir"), root}}, [this, done = std::move(done)](const QJsonValue &result, const QString &) {
+  const int asked = rootGeneration_;
+  core_->call(QStringLiteral("favorite_counts"), {{QStringLiteral("rootDir"), root}}, [this, asked, done = std::move(done)](const QJsonValue &result, const QString &) {
+    if (asked != rootGeneration_) return;
     int total = 0;
     const QJsonObject counts = result.toObject();
     for (auto it = counts.begin(); it != counts.end(); ++it) total += it.value().toInt();

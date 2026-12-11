@@ -8,11 +8,11 @@
 #include "metadata.h"
 #include "thumb.h"
 #include "util.h"
+#include "vault.h"
 
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSet>
-#include <QtConcurrent>
 #include <atomic>
 
 namespace core::maintenance {
@@ -40,6 +40,7 @@ QStringList mediaIn(const QString &album) {
 
 quint64 rebuildThumbnails(const QString &root) {
   if (!isDir(root)) fail(QStringLiteral("%1 is not a directory").arg(root));
+  vault::requireUnlocked(root);
   Directory library(canonical(root));
   quint64 written = 0;
   for (const QString &album : album::walkAlbumPaths(root)) {
@@ -47,9 +48,11 @@ quint64 rebuildThumbnails(const QString &root) {
     clearThumbnailFiles(library.descend(path::relative(album, root)));
     createDerivedDir(thumbDir);
     std::atomic<quint64> done {0};
-    QtConcurrent::blockingMap(mediaIn(album), [&](const QString &file) {
+    const QStringList files = mediaIn(album);
+    parallelFor(size_t(files.size()), defaultParallelism(4, 16), [&](size_t i) {
+      metadata::BackgroundMetadataWrites batched;
       try {
-        thumb::ensureThumb(file, thumbDir);
+        thumb::ensureThumb(files[qsizetype(i)], thumbDir);
         ++done;
       } catch (const std::exception &) {
       }
@@ -61,21 +64,31 @@ quint64 rebuildThumbnails(const QString &root) {
 
 quint64 rebuildMetadata(const QString &root) {
   if (!isDir(root)) fail(QStringLiteral("%1 is not a directory").arg(root));
+  vault::requireUnlocked(root);
+  const AdvancedSettings settings = readSettings();
   quint64 written = 0;
   for (const QString &album : album::walkAlbumPaths(root)) {
+    QStringList files;
     QSet<QString> visited;
     for (const QString &file : mediaIn(album)) {
       if (visited.contains(file)) continue;
       visited.insert(file);
-      metadata::getFileMetadata(file);
-      ++written;
+      files << file;
     }
+    std::atomic<quint64> done{0};
+    parallelFor(size_t(files.size()), defaultParallelism(4, 16), [&](size_t i) {
+      metadata::BackgroundMetadataWrites batched;
+      metadata::getFileMetadataWithSettings(files[qsizetype(i)], settings);
+      ++done;
+    });
+    written += done;
   }
   return written;
 }
 
 quint64 resetDuplicates(const QString &root) {
   if (!isDir(root)) fail(QStringLiteral("%1 is not a directory").arg(root));
+  vault::requireUnlocked(root);
   quint64 removed = 0;
   for (const QString &album : album::walkAlbumPaths(root)) {
     metadata::prepareDatabase(album);
@@ -87,6 +100,7 @@ quint64 resetDuplicates(const QString &root) {
 
 quint64 clearRoom237Artifacts(const QString &root) {
   if (!isDir(root)) fail(QStringLiteral("%1 is not a directory").arg(root));
+  vault::requireUnlocked(root);
   Directory library(canonical(root));
   quint64 cleared = 0;
   QStringList dirs = album::walkAlbumPaths(root);

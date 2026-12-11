@@ -124,7 +124,10 @@ static std::optional<QString> embeddedTimestampRevision(const QString &path) {
 // The value an encrypted file carries is sealed: a manual date is as private as the photograph.
 static QByteArray timestampValue(const QString &path, qint64 timestamp) {
   const QByteArray plain = QByteArray::number(timestamp);
-  if (const auto keys = vault::keysFor(path); keys && vault::isEncryptedFile(path)) return vault::sealAttribute(*keys, path, plain);
+  bool inVault = false;
+  const auto keys = vault::keysFor(path, &inVault);
+  if (inVault && !keys) fail(QStringLiteral("This library is locked"));
+  if (keys && vault::isEncryptedFile(path)) return vault::sealAttribute(*keys, path, plain);
   return plain;
 }
 
@@ -332,9 +335,9 @@ FileMetaEntry updateFileMeta(const QString &dir, const QString &name, const std:
 // --- Batched derived writes --------------------------------------------------------------------------------------
 
 namespace {
-constexpr size_t kBatchSize = 32;
+constexpr size_t kBatchSize = 128;
 constexpr auto kBatchWait = std::chrono::milliseconds(8);
-constexpr size_t kMaxOutstanding = 96;  // 64 queued + 32 in flight.
+constexpr size_t kMaxOutstanding = 256;  // 128 queued + 128 in flight.
 
 struct DerivedWrite {
   QString path, name;
@@ -431,7 +434,7 @@ public:
   void send(DerivedWrite write) {
     write.permit = std::make_shared<Budget::Permit>(budget_);
     std::unique_lock lock(mutex_);
-    spaceAvailable_.wait(lock, [this] { return queue_.size() < 64; });
+    spaceAvailable_.wait(lock, [this] { return queue_.size() < kBatchSize; });
     queue_.push_back(std::move(write));
     itemAvailable_.notify_one();
   }
@@ -758,6 +761,14 @@ static ProbeResult probeWithSettings(const QString &path, bool isVideo, const Ad
   // Dimensions of a still image are in its header; only containers need a decoder probe.
   if (!isVideo && native_image::metadataEnabled())
     if (const auto size = native_image::dimensions(path)) return {std::nullopt, size->first, size->second};
+  // Fast in-process MP4/MOV/M4V container header probe (avoids spawning ffmpeg when no meta/udta override exists).
+  if (isVideo && path::hasExtension(path, {"mp4", "mov", "m4v"})) {
+    if (const auto qt = probe::quickTimeVideoInfo(path); qt && (!settings.metadata.parseCreationTime || !qt->hasMetaOverride)) {
+      std::optional<qint64> shoot;
+      if (settings.metadata.parseCreationTime && qt->creationTime && supportedTimestamp(*qt->creationTime)) shoot = qt->creationTime;
+      return {shoot, qt->width, qt->height};
+    }
+  }
   DecodePermit permit;
   // Probing one frame for stream tags and dimensions needs no hardware decoder; hardware session setup is
   // slower than software decode here and can stall or fail on virtualized hosts.
@@ -777,8 +788,22 @@ static ProbeResult probeWithSettings(const QString &path, bool isVideo, const Ad
 static ProbeResult probeEncrypted(QIODevice &plain, const QString &ext, bool isVideo, const AdvancedSettings &settings) {
   if (!isVideo) {
     plain.seek(0);
-    const QByteArray bytes = plain.read(qint64(1) << 30);
-    if (const auto size = native_image::dimensionsFromData(bytes)) return {std::nullopt, size->first, size->second};
+    // Read only the header first to avoid decrypting multi-megabyte originals just for dimensions.
+    const QByteArray head = plain.read(256 * 1024);
+    if (const auto size = native_image::dimensionsFromData(head)) return {std::nullopt, size->first, size->second};
+    if (head.size() < plain.size()) {
+      plain.seek(0);
+      const QByteArray bytes = plain.read(qint64(1) << 30);
+      if (const auto size = native_image::dimensionsFromData(bytes)) return {std::nullopt, size->first, size->second};
+    }
+  }
+  if (isVideo && (ext == QLatin1String("mp4") || ext == QLatin1String("mov") || ext == QLatin1String("m4v"))) {
+    plain.seek(0);
+    if (const auto qt = probe::quickTimeVideoInfo(plain, quint64(plain.size())); qt && (!settings.metadata.parseCreationTime || !qt->hasMetaOverride)) {
+      std::optional<qint64> shoot;
+      if (settings.metadata.parseCreationTime && qt->creationTime && supportedTimestamp(*qt->creationTime)) shoot = qt->creationTime;
+      return {shoot, qt->width, qt->height};
+    }
   }
   DecodePermit permit;
   plain.seek(0);
@@ -857,6 +882,7 @@ QString getFileMetadataWithSettings(const QString &path, const AdvancedSettings 
     entry.metaSettingsVersion = version;
     entry.metaFailed = false;
     entry.metaFailedSourceRevision.reset();
+    if (sealed && !sealed->name.isEmpty()) entry.vaultName = sealed->name;
   });
   if (!written.meta) fail(QStringLiteral("Metadata result was not persisted"));
   return *written.meta;
@@ -886,13 +912,19 @@ void invalidateMediaContent(const QString &path) {
 
 // --- HEIC companions ---------------------------------------------------------------------------------------------
 
+bool isImageMediaFromEntry(const QString &name, const std::optional<FileMetaEntry> &entry) {
+  if (!constants::isMedia(name)) return false;
+  if (!constants::isEncryptedName(name)) return constants::isImageExtension(constants::lowerExtension(name));
+  if (entry && entry->vaultName) return constants::isImageExtension(constants::lowerExtension(*entry->vaultName));
+  if (entry && entry->meta && validPackedMeta(*entry->meta)) return unpackFileMeta(*entry->meta).i;
+  return false;
+}
+
 bool isImageMedia(const QString &album, const QString &name) {
   if (!constants::isMedia(name)) return false;
   if (!constants::isEncryptedName(name)) return constants::isImageExtension(constants::lowerExtension(name));
   try {
-    const auto entry = readFileEntry(path::join(album, name));
-    if (entry && entry->vaultName) return constants::isImageExtension(constants::lowerExtension(*entry->vaultName));
-    if (entry && entry->meta && validPackedMeta(*entry->meta)) return unpackFileMeta(*entry->meta).i;
+    return isImageMediaFromEntry(name, readFileEntry(path::join(album, name)));
   } catch (const Error &) {
   }
   return false;

@@ -70,7 +70,7 @@ private:
   CoreClient *core_;
   QString root_, recoveryKey_;
   QStackedLayout *pages_;
-  QWidget *form_, *keyPage_, *checkPage_;
+  QWidget *form_, *formContent_, *keyPage_, *checkPage_;
   QLineEdit *password_, *repeat_, *decoy_ = nullptr, *pin_;
   KeyInput *checkInput_;
   QLabel *pinLabel_, *error_, *keyText_, *touch_, *checkText_, *checkError_;
@@ -128,6 +128,7 @@ public:
 signals:
   // decoy: the decoy password was entered; the real root stays locked.
   void unlocked(bool decoy);
+  void changeRoot();
 protected:
   void paintEvent(QPaintEvent *) override;
   void showEvent(QShowEvent *) override;
@@ -138,9 +139,9 @@ private:
   CoreClient *core_;
   QString root_;
   QStringList kinds_, pinKinds_;
-  bool resumable_ = false, recovery_ = false, busy_ = false, usedRecovery_ = false;
+  bool resumable_ = false, recovery_ = false, busy_ = false, usedRecovery_ = false, damaged_ = false;
   QLabel *title_, *subtitle_, *error_;
   QLineEdit *password_, *pin_;
   KeyInput *recoveryKey_;
-  TextButton *primary_, *secondary_, *useRecovery_, *usePassword_;
+  TextButton *primary_, *secondary_, *useRecovery_, *usePassword_, *chooseOther_;
 };

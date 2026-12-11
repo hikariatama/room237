@@ -1336,18 +1336,25 @@ DateTimePicker::DateTimePicker(QWidget *parent) : QWidget(parent) {
   };
   connect(hour_, &QLineEdit::textEdited, this, applyTime);
   connect(minute_, &QLineEdit::textEdited, this, applyTime);
-  connect(month_, &QAbstractButton::clicked, this, [this] {
+  const auto ownerPopover = [this]() -> Popover * {
+    for (QWidget *p = parentWidget(); p; p = p->parentWidget())
+      if (auto *pop = qobject_cast<Popover *>(p)) return pop;
+    return nullptr;
+  };
+  connect(month_, &QAbstractButton::clicked, this, [this, ownerPopover] {
     QVector<MenuItem> items;
     for (int m = 1; m <= 12; m++) items.push_back({{}, monthTitle(m), [this, m] { setMonth(m, value_.date().year()); }, true, false, false, m == value_.date().month()});
     QWidget *host = window()->findChild<QWidget *>(QStringLiteral("overlayHost"));
-    Menu::select(host, items, hostRect(host, month_), Qt::AlignLeft, 124);
+    Menu *menu = Menu::select(host, items, hostRect(host, month_), Qt::AlignLeft, 124);
+    if (Popover *owner = ownerPopover()) menu->setKeepWithParent(owner);
   });
-  connect(year_, &QAbstractButton::clicked, this, [this] {
+  connect(year_, &QAbstractButton::clicked, this, [this, ownerPopover] {
     QVector<MenuItem> items;
     const int current = value_.date().year();
     for (int y = current - 7; y <= current + 3; y++) items.push_back({{}, QString::number(y), [this, y] { setMonth(value_.date().month(), y); }, true, false, false, y == current});
     QWidget *host = window()->findChild<QWidget *>(QStringLiteral("overlayHost"));
-    Menu::select(host, items, hostRect(host, year_), Qt::AlignLeft, 110);
+    Menu *menu = Menu::select(host, items, hostRect(host, year_), Qt::AlignLeft, 110);
+    if (Popover *owner = ownerPopover()) menu->setKeepWithParent(owner);
   });
 }
 void DateTimePicker::setDateTime(const QDateTime &value) {

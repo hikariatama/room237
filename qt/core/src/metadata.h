@@ -103,6 +103,7 @@ void writeEmbeddedTimestamp(const QString &path, qint64 timestamp);  // Tests an
 // HEIC companions recorded by older builds.
 // Images among plain names, and among encrypted ones by the kind their sealed record names.
 bool isImageMedia(const QString &album, const QString &name);
+bool isImageMediaFromEntry(const QString &name, const std::optional<FileMetaEntry> &entry);
 bool heicHiddenByEntry(const QString &album, const FileMetaEntry &entry);
 QSet<QString> hiddenHeicNames(const QString &album);
 bool heicBindingCurrent(const QString &dir, const QString &name, const HeicConversion &binding);

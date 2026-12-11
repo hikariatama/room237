@@ -93,8 +93,6 @@ void cleanupDeletedArtifacts(const QString &album, const Journal &journal, const
   }
   // Remove legacy rows first so a restart cannot migrate them back into JSON.
   metadata::removeDeletedMetadataWithGuard(album, names, guard);
-  for (const QString &directory : {thumbs, metadataDir})
-    if (isDir(directory)) syncDirectory(directory);
 }
 
 void removeEmptyDir(const QString &p) {
@@ -135,7 +133,7 @@ void finishOrRollback(const QString &album, const QString &staging, const Journa
       if (!retained) {
         if (info.isFile) opened = source->openRegular(entry.name, QIODevice::ReadOnly, true);
         checkpoint(QStringLiteral("before_staged_claim"));
-        source->claim(entry.name, *claim, "entry", info, opened.get());
+        source->claim(entry.name, *claim, "entry", info, opened.get(), {}, false);
       }
       auto expected = claim->info("entry");
       if (!(expected.isFile || expected.isSymlink) || metadata::sourceRevisionFromInfo(expected) != entry.revision)
@@ -157,14 +155,16 @@ void finishOrRollback(const QString &album, const QString &staging, const Journa
         const auto restored = destination->info(entry.name);
         if (restored.dev != expected.dev || restored.ino != expected.ino) fail(QStringLiteral("Deletion rollback destination changed; preserving journal"));
       }
-      claim->sync(); destination->sync(); source->removeEmpty(claimName, &*claim);
+      source->removeEmpty(claimName, &*claim);
     } catch (const Error &error) {
       errors << QStringLiteral("%1: %2").arg(entry.name, error.message());
     }
   }
   if (!errors.isEmpty()) fail(errors.join(QStringLiteral("; ")));
-  syncDirectory(album);
-  syncDirectory(staging);
+  if (!journal.committed) {
+    syncDirectory(album);
+    syncDirectory(staging);
+  }
   if (journal.committed) {
     checkpoint(QStringLiteral("after_media_cleanup"));
     cleanupDeletedArtifacts(album, journal, guard);
@@ -384,7 +384,6 @@ DeleteBatchResult deleteBatchWithMode(const QString &requestedAlbum, const std::
   TempDir temporary(album, kPrefix);
   validateJournal(journal);
   writeJournal(temporary.path(), journal);
-  syncDirectory(album);
   const QString staging = temporary.path();
   temporary.release();
   try {
@@ -394,7 +393,7 @@ DeleteBatchResult deleteBatchWithMode(const QString &requestedAlbum, const std::
       auto source = access.directory(album), destination = access.directory(staging);
       const FileInfo admitted = source->info(entry.name);
       checkpoint(QStringLiteral("before_delete_claim"));
-      source->claim(entry.name, *destination, entry.name, admitted);
+      source->claim(entry.name, *destination, entry.name, admitted, nullptr, {}, false);
       if (ownedRevision(target) != entry.revision) fail(QStringLiteral("Media changed during deletion"));
       checkpoint(QStringLiteral("staged"));
     }

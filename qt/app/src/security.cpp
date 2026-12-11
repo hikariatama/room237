@@ -15,6 +15,7 @@
 #include <QKeyEvent>
 #include <QPainter>
 #include <QPointer>
+#include <QScrollArea>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -65,6 +66,9 @@ QString explain(const QString &error) {
   if (error.contains(QLatin1String("not touched in time"))) return t("security.error.fido.timeout");
   if (error.contains(QLatin1String("does not support hmac-secret"))) return t("security.error.fido.unsupported");
   if (error.contains(QLatin1String("does not hold the key"))) return t("security.error.fido.otherKey");
+  if (error.contains(QLatin1String("Another Room237 is converting"))) return t("security.error.converting");
+  if (error.contains(QLatin1String("already encrypted"))) return t("security.error.alreadyEncrypted");
+  if (error.contains(QLatin1String("vault file of this root is damaged"))) return t("security.error.vaultDamaged");
   return error;
 }
 // Text of the key's shape for the blurred spoiler: the real key is not on screen until it is revealed.
@@ -117,8 +121,15 @@ HardeningSetup::HardeningSetup(QWidget *host, CoreClient *core, const QString &r
     : Popover(host, DialogSurface), core_(core), root_(root), started_(std::move(started)) {
   setDismissOnOutside(false);
   pages_ = new QStackedLayout(content_);
-  form_ = new QWidget;
-  auto *layout = new QVBoxLayout(form_);
+  auto *scroll = new QScrollArea;
+  scroll->setFrameShape(QFrame::NoFrame);
+  scroll->setWidgetResizable(true);
+  scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  scroll->setStyleSheet(QStringLiteral("QScrollArea{background:transparent}QScrollArea>QWidget>QWidget{background:transparent}"));
+  form_ = scroll;
+  formContent_ = new QWidget;
+  scroll->setWidget(formContent_);
+  auto *layout = new QVBoxLayout(formContent_);
   layout->setContentsMargins(20, 20, 20, 20);
   layout->setSpacing(10);
   layout->addWidget(text(t("security.setup.title", {{"folder", QFileInfo(root).fileName()}}), 16, QFont::DemiBold, "#ffffff"));
@@ -188,7 +199,8 @@ HardeningSetup::HardeningSetup(QWidget *host, CoreClient *core, const QString &r
   layout->addLayout(buttons);
   connect(cancel_, &QAbstractButton::clicked, this, &Popover::animateClose);
   connect(encrypt_, &QAbstractButton::clicked, this, &HardeningSetup::submit);
-  for (QLineEdit *field : {password_, repeat_}) connect(field, &QLineEdit::returnPressed, this, &HardeningSetup::submit);
+  for (QLineEdit *field : {password_, repeat_, decoy_, pin_})
+    if (field) connect(field, &QLineEdit::returnPressed, this, &HardeningSetup::submit);
 
   keyPage_ = new QWidget;
   auto *keys = new QVBoxLayout(keyPage_);
@@ -285,7 +297,10 @@ void HardeningSetup::fit() {
   // The key and its check need the room of a whole key on one line.
   QWidget *page = pages_->currentWidget();
   const int width = page == form_ ? 400 : 660;
-  setPanelSize({width, page->layout()->totalHeightForWidth(width) + 2});
+  QLayout *layout = page == form_ ? formContent_->layout() : page->layout();
+  int height = layout->totalHeightForWidth(width) + 2;
+  if (QWidget *host = parentWidget(); host && host->height() > 80) height = qMin(height, host->height() - 40);
+  setPanelSize({width, height});
 }
 void HardeningSetup::updatePin() {
   bool tpm = false, fido = false;
@@ -319,6 +334,12 @@ void HardeningSetup::showKey(bool shown) {
 }
 void HardeningSetup::showCheck() {
   const qsizetype groups = recoveryKey_.split(QLatin1Char('-')).size();
+  if (groups < 2) {
+    recoveryKey_.fill(QLatin1Char('0'));
+    setPinned(false);
+    animateClose();
+    return;
+  }
   groupA_ = QRandomGenerator::system()->bounded(int(groups));
   do groupB_ = QRandomGenerator::system()->bounded(int(groups));
   while (groupB_ == groupA_);
@@ -454,6 +475,7 @@ EncryptOffer::EncryptOffer(QWidget *host, const QString &rootName, std::function
 // --- Removal -------------------------------------------------------------------------------------------------------
 
 RemoveEncryption::RemoveEncryption(QWidget *host, CoreClient *core, const QString &root, std::function<void(int)> started) : Popover(host, DialogSurface) {
+  setDismissOnOutside(false);
   auto *layout = new QVBoxLayout(content_);
   layout->setContentsMargins(20, 20, 20, 20);
   layout->setSpacing(10);
@@ -474,32 +496,46 @@ RemoveEncryption::RemoveEncryption(QWidget *host, CoreClient *core, const QStrin
   layout->addSpacing(4);
   layout->addLayout(buttons);
   const auto resize = [this, layout] { setPanelSize({380, layout->totalHeightForWidth(380) + 2}); };
-  const auto submit = [this, core, root, password, error, remove, resize, started = std::move(started)] {
-    if (password->text().isEmpty() || !remove->isEnabled()) return;
+  const auto submit = [this, core, root, password, error, cancel, remove, resize, started = std::move(started)] {
+    if (!remove->isEnabled()) return;
+    if (password->text().isEmpty()) {
+      showError(error, t("security.error.needPassword"));
+      password->setFocus();
+      resize();
+      return;
+    }
+    showError(error, {});
     remove->setBusy(true);
     remove->setEnabled(false);
+    cancel->setEnabled(false);
+    setDismissOnEscape(false);
     QPointer<RemoveEncryption> self(this);
-    core->call(QStringLiteral("vault_verify_password"), {{QStringLiteral("root"), root}, {QStringLiteral("password"), password->text()}}, [self, core, root, password, error, remove, resize, started](const QJsonValue &value, const QString &failure) {
+    core->call(QStringLiteral("vault_verify_password"), {{QStringLiteral("root"), root}, {QStringLiteral("password"), password->text()}}, [self, core, root, password, error, cancel, remove, resize, started](const QJsonValue &value, const QString &failure) {
       if (!self) return;
       if (!failure.isEmpty() || !value.toBool()) {
         remove->setBusy(false);
         remove->setEnabled(true);
+        cancel->setEnabled(true);
+        self->setDismissOnEscape(true);
         showError(error, failure.isEmpty() ? t("security.error.wrongPassword") : explain(failure));
         resize();
         return;
       }
       password->clear();
-      core->call(QStringLiteral("vault_decrypt"), {{QStringLiteral("root"), root}}, [self, error, remove, resize, started](const QJsonValue &value, const QString &failure) {
+      core->call(QStringLiteral("vault_decrypt"), {{QStringLiteral("root"), root}}, [self, error, cancel, remove, resize, started](const QJsonValue &value, const QString &failure) {
         if (!self) return;
         remove->setBusy(false);
         remove->setEnabled(true);
+        cancel->setEnabled(true);
+        self->setDismissOnEscape(true);
         if (!failure.isEmpty()) {
           showError(error, explain(failure));
           resize();
           return;
         }
         self->closeNow();
-        if (started) started(value.toObject().value(QLatin1String("report")).toInt(-1));
+        const QJsonObject obj = value.toObject();
+        if (started) started(obj.contains(QLatin1String("report")) ? obj.value(QLatin1String("report")).toInt(-1) : -1);
       });
     });
   };
@@ -514,6 +550,7 @@ RemoveEncryption::RemoveEncryption(QWidget *host, CoreClient *core, const QStrin
 // --- New factor ----------------------------------------------------------------------------------------------------
 
 ReplaceFactor::ReplaceFactor(QWidget *host, CoreClient *core, const QString &root, std::function<void(QString)> done) : Popover(host, DialogSurface) {
+  setDismissOnOutside(false);
   auto *layout = new QVBoxLayout(content_);
   layout->setContentsMargins(20, 20, 20, 20);
   layout->setSpacing(10);
@@ -537,24 +574,39 @@ ReplaceFactor::ReplaceFactor(QWidget *host, CoreClient *core, const QString &roo
   const auto resize = [this, layout] { setPanelSize({380, layout->totalHeightForWidth(380) + 2}); };
   connect(cancel, &QAbstractButton::clicked, this, &Popover::animateClose);
   connect(this, &Popover::closed, this, &QObject::deleteLater);
+  auto factorButtons = std::make_shared<QVector<TextButton *>>();
   QPointer<ReplaceFactor> guard(this);
-  core->call(QStringLiteral("vault_factors"), {}, [this, guard, core, root, kinds, pin, error, resize, done](const QJsonValue &value, const QString &) {
+  core->call(QStringLiteral("vault_factors"), {}, [this, guard, core, root, kinds, pin, error, cancel, resize, factorButtons, done](const QJsonValue &value, const QString &) {
     if (!guard) return;
+    int availableCount = 0;
     for (const FactorChoice &choice : factorChoices(value.toObject())) {
       if (!choice.available) continue;
+      availableCount++;
       auto *button = new TextButton(factorTitle(choice.kind), TextButton::Outline);
       button->setIcon(choice.system ? "fingerprint" : "key");
       button->setAlignLeft(true);
       kinds->addWidget(button);
+      factorButtons->push_back(button);
       if (factorNeedsPin(choice.kind)) pin->show();
-      connect(button, &QAbstractButton::clicked, this, [this, core, root, kind = choice.kind, pin, error, resize, button, done] {
+      connect(button, &QAbstractButton::clicked, this, [this, core, root, kind = choice.kind, pin, error, cancel, resize, button, factorButtons, done] {
+        if (!button->isEnabled()) return;
+        showError(error, {});
         button->setBusy(true);
+        for (TextButton *b : *factorButtons) b->setEnabled(false);
+        cancel->setEnabled(false);
+        setDismissOnEscape(false);
         QPointer<ReplaceFactor> self(this);
-        core->call(QStringLiteral("vault_add_factor"), {{QStringLiteral("root"), root}, {QStringLiteral("kind"), kind}, {QStringLiteral("reason"), t("security.prompt.setup")}, {QStringLiteral("pin"), pin->text()}}, [self, error, resize, button, done](const QJsonValue &, const QString &failure) {
+        core->call(QStringLiteral("vault_add_factor"), {{QStringLiteral("root"), root}, {QStringLiteral("kind"), kind}, {QStringLiteral("reason"), t("security.prompt.setup")}, {QStringLiteral("pin"), pin->text()}}, [self, pin, error, cancel, resize, button, factorButtons, done](const QJsonValue &, const QString &failure) {
           if (!self) return;
           button->setBusy(false);
+          for (TextButton *b : *factorButtons) b->setEnabled(true);
+          cancel->setEnabled(true);
+          self->setDismissOnEscape(true);
           if (!failure.isEmpty()) {
-            if (failure.contains(QLatin1String("needs its PIN"))) self->findChild<QLineEdit *>()->show();
+            if (failure.contains(QLatin1String("needs its PIN"))) {
+              pin->show();
+              pin->setFocus();
+            }
             showError(error, explain(failure));
             resize();
             return;
@@ -564,6 +616,7 @@ ReplaceFactor::ReplaceFactor(QWidget *host, CoreClient *core, const QString &roo
         });
       });
     }
+    if (availableCount == 0) showError(error, t("security.factor.unavailable"));
     resize();
   });
   resize();
@@ -606,7 +659,8 @@ VaultUnlock::VaultUnlock(QWidget *parent, CoreClient *core) : QWidget(parent), c
   column->addSpacing(8);
   useRecovery_ = new TextButton(t("security.unlock.useRecovery"), TextButton::Ghost);
   usePassword_ = new TextButton(t("security.unlock.usePassword"), TextButton::Ghost);
-  for (TextButton *button : {useRecovery_, usePassword_}) {
+  chooseOther_ = new TextButton(t("security.unlock.chooseOther"), TextButton::Ghost);
+  for (TextButton *button : {useRecovery_, usePassword_, chooseOther_}) {
     button->setSmall(true);
     column->addWidget(button, 0, Qt::AlignHCenter);
   }
@@ -621,6 +675,7 @@ VaultUnlock::VaultUnlock(QWidget *parent, CoreClient *core) : QWidget(parent), c
     resumable_ = false;
     layoutMode();
   });
+  connect(chooseOther_, &QAbstractButton::clicked, this, &VaultUnlock::changeRoot);
   for (QLineEdit *field : {password_, pin_})
     connect(field, &QLineEdit::returnPressed, this, [this] { primary_->click(); });
   connect(recoveryKey_, &KeyInput::submitted, this, [this] { primary_->click(); });
@@ -635,9 +690,12 @@ void VaultUnlock::start(const QString &root, const QJsonObject &status) {
   // The system prompt goes first.
   std::stable_sort(kinds_.begin(), kinds_.end(), [](const QString &a, const QString &b) { return a != QLatin1String("fido2") && b == QLatin1String("fido2"); });
   resumable_ = status.value(QLatin1String("resumable")).toBool();
-  recovery_ = false;
+  const QString statusError = status.value(QLatin1String("error")).toString();
+  damaged_ = !statusError.isEmpty();
+  recovery_ = !damaged_ && kinds_.isEmpty();
+  if (recovery_) resumable_ = false;
   busy_ = false;
-  showError(error_, {});
+  showError(error_, statusError.isEmpty() ? QString() : explain(statusError));
   password_->clear();
   recoveryKey_->clear();
   pin_->clear();
@@ -648,40 +706,48 @@ void VaultUnlock::retranslate() {
   pin_->setPlaceholderText(t("security.pin"));
   useRecovery_->setText(t("security.unlock.useRecovery"));
   usePassword_->setText(t("security.unlock.usePassword"));
+  chooseOther_->setText(t("security.unlock.chooseOther"));
   layoutMode();
 }
 void VaultUnlock::layoutMode() {
   title_->setText(t("security.unlock.title"));
   subtitle_->setText(recovery_ ? t("security.unlock.recoverySubtitle") : resumable_ ? t("security.unlock.resumeSubtitle") : t("security.unlock.subtitle"));
-  password_->setVisible(!resumable_);
-  recoveryKey_->setVisible(recovery_);
+  const bool noFactors = kinds_.isEmpty();
+  password_->setVisible(!damaged_ && !resumable_);
+  recoveryKey_->setVisible(!damaged_ && recovery_);
   const QString first = kinds_.value(0);
-  pin_->setVisible(!recovery_ && !pinKinds_.isEmpty());
+  pin_->setVisible(!damaged_ && !recovery_ && !pinKinds_.isEmpty());
+  primary_->setVisible(!damaged_ && (!noFactors || recovery_));
   primary_->setText(recovery_ ? t("security.unlock.withRecovery") : t("security.unlock.with", {{"factor", factorTitle(first)}}));
   primary_->setIcon(recovery_ ? "key" : first == QLatin1String("fido2") ? "key" : "fingerprint");
-  secondary_->setVisible(!recovery_ && kinds_.size() > 1);
+  secondary_->setVisible(!damaged_ && !recovery_ && kinds_.size() > 1);
   if (kinds_.size() > 1) {
     secondary_->setText(t("security.unlock.with", {{"factor", factorTitle(kinds_[1])}}));
     secondary_->setIcon(kinds_[1] == QLatin1String("fido2") ? "key" : "fingerprint");
   }
+  useRecovery_->setVisible(!damaged_);
   useRecovery_->setText(recovery_ ? t("security.unlock.useFactor") : t("security.unlock.useRecovery"));
-  usePassword_->setVisible(resumable_ && !recovery_);
+  usePassword_->setVisible(!damaged_ && resumable_ && !recovery_);
+  chooseOther_->setVisible(true);
   // The fields are as wide as the button under them, which fits the factor's name.
   int width = qMax(288, primary_->sizeHint().width());
   if (!secondary_->isHidden()) width = qMax(width, secondary_->sizeHint().width());
   for (QWidget *widget : std::initializer_list<QWidget *>{password_, pin_, primary_, secondary_}) widget->setFixedWidth(width);
   for (QLabel *label : {title_, subtitle_}) label->setFixedHeight(label->heightForWidth(label->width()));
   if (isVisible()) {
-    if (recovery_) recoveryKey_->focusFirst();
+    if (damaged_) chooseOther_->setFocus();
+    else if (recovery_) recoveryKey_->focusFirst();
     else if (!resumable_) password_->setFocus();
+    else if (!pin_->isHidden()) pin_->setFocus();
+    else primary_->setFocus();
   }
 }
 void VaultUnlock::setBusy(bool busy) {
   busy_ = busy;
-  for (TextButton *button : {primary_, secondary_, useRecovery_, usePassword_}) button->setEnabled(!busy);
+  for (TextButton *button : {primary_, secondary_, useRecovery_, usePassword_, chooseOther_}) button->setEnabled(!busy);
 }
 void VaultUnlock::run(const QString &kind) {
-  if (busy_ || kind.isEmpty()) return;
+  if (busy_ || damaged_ || kind.isEmpty()) return;
   if (!resumable_ && password_->text().isEmpty()) {
     showError(error_, t("security.error.needPassword"));
     password_->setFocus();
@@ -698,13 +764,17 @@ void VaultUnlock::run(const QString &kind) {
   button->setBusy(true);
   QPointer<VaultUnlock> self(this);
   usedRecovery_ = recovery_;
-  const auto finish = [self, button](const QJsonValue &value, const QString &error) {
+  const auto finish = [self, button, kind](const QJsonValue &value, const QString &error) {
     if (!self) return;
     button->setBusy(false);
     self->setBusy(false);
     if (!error.isEmpty()) {
+      if (error.contains(QLatin1String("needs its PIN")) && !self->pinKinds_.contains(kind)) self->pinKinds_ << kind;
+      if (error.contains(QLatin1String("Enter the password")) && self->resumable_) self->resumable_ = false;
       self->layoutMode();
       showError(self->error_, explain(error));
+      if (error.contains(QLatin1String("needs its PIN")) && !self->pin_->isHidden()) self->pin_->setFocus();
+      else if (error.contains(QLatin1String("Enter the password")) && !self->password_->isHidden()) self->password_->setFocus();
       return;
     }
     self->password_->clear();
@@ -723,8 +793,11 @@ void VaultUnlock::paintEvent(QPaintEvent *) {
   Theme::paintPage(p, rect(), mapTo(window(), QPoint(0, 0)));
 }
 void VaultUnlock::showEvent(QShowEvent *) {
-  if (recovery_) QTimer::singleShot(0, recoveryKey_, &KeyInput::focusFirst);
+  if (damaged_) QTimer::singleShot(0, chooseOther_, qOverload<>(&QWidget::setFocus));
+  else if (recovery_) QTimer::singleShot(0, recoveryKey_, &KeyInput::focusFirst);
   else if (!resumable_) QTimer::singleShot(0, password_, qOverload<>(&QWidget::setFocus));
+  else if (!pin_->isHidden()) QTimer::singleShot(0, pin_, qOverload<>(&QWidget::setFocus));
+  else QTimer::singleShot(0, primary_, qOverload<>(&QWidget::setFocus));
 }
 
 // --- Recovery key input --------------------------------------------------------------------------------------------

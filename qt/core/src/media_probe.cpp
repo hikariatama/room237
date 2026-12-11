@@ -404,6 +404,74 @@ std::optional<qint64> quickTimeCreationTime(const QString &p) {
   return quickTimeCreationTime(file, quint64(file.size()));
 }
 
+std::optional<QuickTimeVideoInfo> quickTimeVideoInfo(QIODevice &in, quint64 length) {
+  int budget = kMaxAtoms;
+  const auto moov = findAtom(in, 0, length, "moov", budget);
+  if (!moov) return std::nullopt;
+  QuickTimeVideoInfo info;
+  for (const Box &child : children(in, moov->first, moov->second, budget)) {
+    if (!memcmp(child.type, "mvhd", 4)) {
+      const quint64 len = child.end - child.start;
+      if (len >= 8 && in.seek(qint64(child.start))) {
+        unsigned char buf[12];
+        if (readExact(in, reinterpret_cast<char *>(buf), len >= 12 ? 12 : 8)) {
+          quint64 t = 0;
+          if (buf[0] == 0) t = be32(buf + 4);
+          else if (buf[0] == 1 && len >= 12) t = be64(buf + 4);
+          if (t > 0 && t <= quint64(std::numeric_limits<qint64>::max())) info.creationTime = qint64(t) - kQuickTimeEpochOffset;
+        }
+      }
+    } else if (!memcmp(child.type, "meta", 4) || !memcmp(child.type, "udta", 4)) {
+      info.hasMetaOverride = true;
+    } else if (!memcmp(child.type, "trak", 4) && info.width == 0) {
+      std::optional<Box> tkhd, mdia;
+      for (const Box &tchild : children(in, child.start, child.end, budget)) {
+        if (!memcmp(tchild.type, "tkhd", 4)) tkhd = tchild;
+        else if (!memcmp(tchild.type, "mdia", 4)) mdia = tchild;
+      }
+      if (!tkhd || !mdia) continue;
+      bool isVideoTrack = false;
+      for (const Box &mchild : children(in, mdia->start, mdia->end, budget)) {
+        if (!memcmp(mchild.type, "hdlr", 4) && mchild.end - mchild.start >= 12 && in.seek(qint64(mchild.start + 8))) {
+          char handler[4];
+          if (readExact(in, handler, 4) && !memcmp(handler, "vide", 4)) isVideoTrack = true;
+          break;
+        }
+      }
+      if (!isVideoTrack) continue;
+      const quint64 tlen = tkhd->end - tkhd->start;
+      if (tlen < 84 || !in.seek(qint64(tkhd->start))) continue;
+      unsigned char buf[96];
+      const qint64 want = qint64(std::min<quint64>(tlen, sizeof(buf)));
+      if (!readExact(in, reinterpret_cast<char *>(buf), want)) continue;
+      const int version = buf[0];
+      const int matOff = version == 1 ? 52 : 40;
+      const int dimOff = version == 1 ? 88 : 76;
+      if (want < dimOff + 8) continue;
+      quint32 w = be32(buf + dimOff) >> 16;
+      quint32 h = be32(buf + dimOff + 4) >> 16;
+      if (w == 0 || h == 0) continue;
+      // Display matrix entries a, b, c, d (16.16 signed fixed-point): 90/270-degree rotation swaps display dimensions.
+      const qint32 a = qint32(be32(buf + matOff));
+      const qint32 b = qint32(be32(buf + matOff + 4));
+      const qint32 c = qint32(be32(buf + matOff + 12));
+      const qint32 d = qint32(be32(buf + matOff + 16));
+      if (std::abs(qint64(b)) > std::abs(qint64(a)) && std::abs(qint64(c)) > std::abs(qint64(d))) std::swap(w, h);
+      info.width = w;
+      info.height = h;
+    }
+  }
+  if (info.width == 0 || info.height == 0) return std::nullopt;
+  return info;
+}
+
+std::optional<QuickTimeVideoInfo> quickTimeVideoInfo(const QString &p) {
+  if (!stat(p).isFile) return std::nullopt;
+  QFile file(p);
+  if (!openFile(file, p, QIODevice::ReadOnly | QIODevice::Unbuffered)) return std::nullopt;
+  return quickTimeVideoInfo(file, quint64(file.size()));
+}
+
 std::optional<Exif> readExif(QIODevice &in) {
   if (!in.seek(0)) return std::nullopt;
   const QByteArray head = in.read(16);

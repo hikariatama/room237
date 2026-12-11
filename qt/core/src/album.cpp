@@ -18,12 +18,15 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QSet>
-#include <QtConcurrent>
 #include <thread>
 
 #ifndef Q_OS_WIN
 #include <cerrno>
 #include <sys/stat.h>
+#include <unistd.h>
+#ifdef Q_OS_MACOS
+#include <sys/clonefile.h>
+#endif
 #else
 #include <windows.h>
 #endif
@@ -279,9 +282,15 @@ ImportResult addMediaFilesBlocking(const QString &dir, const std::vector<Incomin
       }
       fail(QStringLiteral("Too many concurrent filename collisions"));
     };
-    // Each copy is ordered before its rename; one full sync after the last makes the whole import durable.
-    QString lastPublished;
-    for (const IncomingFile &file : files) {
+    // Stage and persist copies in parallel; one full sync after the last makes the whole import durable.
+    struct ImportOutcome {
+      QString copied;
+      std::optional<std::pair<QString, QString>> failed;
+    };
+    std::vector<ImportOutcome> outcomes(files.size());
+    std::mutex persistMutex;
+    parallelFor(files.size(), defaultParallelism(4, 8), [&](size_t i) {
+      const IncomingFile &file = files[i];
       const QString name = file.name.trimmed();
       try {
         if (file.sourcePath) {
@@ -294,33 +303,55 @@ ImportResult addMediaFilesBlocking(const QString &dir, const std::vector<Incomin
           if (path::startsWith(parent, dir) && path::startsWith(dir, parent)) {
             const QString own = path::fileName(source);
             if (own.isEmpty()) fail(QStringLiteral("Invalid source filename"));
-            copied << own;
-            continue;
+            outcomes[i].copied = own;
+            return;
           }
           TempFile temporary(dir, kImportPrefix);
-          QFile in(source);
-          if (!in.open(QIODevice::ReadOnly)) fail(in.errorString());
-          QFile out(temporary.path());
-          if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) fail(out.errorString());
-          QByteArray chunk;
-          while (!(chunk = in.read(1 << 20)).isEmpty())
-            if (out.write(chunk) != chunk.size()) fail(out.errorString());
-          if (in.error() != QFileDevice::NoError) fail(in.errorString());
-          out.close();
-          temporary.syncOrdered();
-          copied << persist(temporary, name);
-          lastPublished = path::join(dir, copied.last());
+          bool cloned = false;
+#ifdef Q_OS_MACOS
+          if (::unlink(QFile::encodeName(temporary.path()).constData()) == 0 &&
+              ::clonefile(QFile::encodeName(source).constData(), QFile::encodeName(temporary.path()).constData(), 0) == 0) {
+            cloned = true;
+          }
+#endif
+          if (!cloned) {
+            QFile in(source);
+            if (!in.open(QIODevice::ReadOnly)) fail(in.errorString());
+            QFile out(temporary.path());
+            if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) fail(out.errorString());
+            QByteArray chunk(1 << 20, Qt::Uninitialized);
+            for (;;) {
+              const qint64 n = in.read(chunk.data(), chunk.size());
+              if (n < 0) fail(in.errorString());
+              if (n == 0) break;
+              if (out.write(chunk.constData(), n) != n) fail(out.errorString());
+            }
+            if (in.error() != QFileDevice::NoError) fail(in.errorString());
+            out.close();
+            temporary.syncOrdered();
+          }
+          std::lock_guard lock(persistMutex);
+          outcomes[i].copied = persist(temporary, name);
         } else if (file.data) {
           TempFile temporary(dir, kImportPrefix);
           temporary.write(*file.data);
           temporary.syncOrdered();
-          copied << persist(temporary, name);
-          lastPublished = path::join(dir, copied.last());
+          std::lock_guard lock(persistMutex);
+          outcomes[i].copied = persist(temporary, name);
         } else {
           fail(QStringLiteral("Import file has no data or source"));
         }
       } catch (const Error &error) {
-        result.failed.emplace_back(name, error.message());
+        outcomes[i].failed.emplace(name, error.message());
+      }
+    });
+    QString lastPublished;
+    for (auto &outcome : outcomes) {
+      if (outcome.failed) {
+        result.failed.push_back(std::move(*outcome.failed));
+      } else if (!outcome.copied.isEmpty()) {
+        copied << outcome.copied;
+        lastPublished = path::join(dir, outcome.copied);
       }
     }
     if (!lastPublished.isEmpty()) {
@@ -346,42 +377,50 @@ ImportResult addMediaFilesBlocking(const QString &dir, const std::vector<Incomin
     qWarning("Import metadata unavailable: %s", qUtf8Printable(error.message()));
   }
   const AdvancedSettings settings = readSettings();
-  const QList<std::optional<DetachedMediaEntry>> added = QtConcurrent::blockingMapped(unique, [&](const QString &targetName) -> std::optional<DetachedMediaEntry> {
-    const QString file = path::join(dir, targetName);
-    if (!isFile(file)) {
-      qWarning("add_media_files: %s is not a file", qUtf8Printable(file));
-      return std::nullopt;
-    }
-    try {
-      thumb::ensureThumbWithSettings(file, path::join(dir, thumb::kThumbDir), settings);
-    } catch (const std::exception &) {
-    }
-    QString meta;
-    try {
-      meta = metadata::getFileMetadataCached(file);
-    } catch (const std::exception &error) {
-      qWarning("add_media_files: failed to get metadata for %s: %s", qUtf8Printable(targetName), error.what());
-      // The original has already been published. Return it to the interface even if derived data is unavailable.
-      meta = fallbackMediaMetadata(file);
-    }
-    try {
-      if (!duplicates::computeHashForPath(albumMeta, file, settings.hashConfig(), settings)) qInfo("hash not computed for %s", qUtf8Printable(file));
-    } catch (const std::exception &) {
-    }
-    DetachedMediaEntry entry;
-    try {
-      if (auto stored = metadata::readFileEntry(file)) entry.blurPreview = stored->blurPreview;
-    } catch (const std::exception &) {
-    }
-    entry.revision = metadata::mediaRevision(file);
-    entry.thumbnailName = thumb::detachedThumbnailName(file);
-    entry.meta = meta;
-    entry.name = path::fileName(file);
-    if (albumMeta.files.value(targetName).favorite) entry.favorite = true;
-    return entry;
+  std::vector<std::optional<DetachedMediaEntry>> added(size_t(unique.size()));
+  parallelFor(size_t(unique.size()), defaultParallelism(4, 16), [&](size_t i) {
+    metadata::BackgroundMetadataWrites batched;
+    const QString &targetName = unique[qsizetype(i)];
+      const QString file = path::join(dir, targetName);
+      if (!isFile(file)) {
+        qWarning("add_media_files: %s is not a file", qUtf8Printable(file));
+        return;
+      }
+      try {
+        thumb::ensureThumbWithSettings(file, path::join(dir, thumb::kThumbDir), settings);
+      } catch (const std::exception &) {
+      }
+      QString meta;
+      try {
+        meta = metadata::getFileMetadataCachedWithSettings(file, settings);
+      } catch (const std::exception &error) {
+        qWarning("add_media_files: failed to get metadata for %s: %s", qUtf8Printable(targetName), error.what());
+        // The original has already been published. Return it to the interface even if derived data is unavailable.
+        meta = fallbackMediaMetadata(file);
+      }
+      try {
+        if (!duplicates::computeHashForPath(albumMeta, file, settings.hashConfig(), settings)) qInfo("hash not computed for %s", qUtf8Printable(file));
+      } catch (const std::exception &) {
+      }
+      DetachedMediaEntry entry;
+      entry.revision = metadata::mediaRevision(file);
+      entry.thumbnailName = thumb::detachedThumbnailName(file);
+      entry.meta = meta;
+      entry.name = path::fileName(file);
+      if (albumMeta.files.value(targetName).favorite) entry.favorite = true;
+      added[i] = std::move(entry);
   });
-  for (const auto &entry : added)
-    if (entry) result.added.push_back(*entry);
+  // Read blur previews once after BackgroundMetadataWrites flushes (avoids flushing SQLite per file inside the loop).
+  AlbumMeta flushedMeta;
+  try {
+    flushedMeta = metadata::readSelectedMetadata(dir, unique, false);
+  } catch (const std::exception &) {
+  }
+  for (auto &entry : added) {
+    if (!entry) continue;
+    if (auto it = flushedMeta.files.constFind(entry->name); it != flushedMeta.files.cend()) entry->blurPreview = it->blurPreview;
+    result.added.push_back(std::move(*entry));
+  }
   return result;
 }
 }  // namespace
@@ -653,6 +692,7 @@ RenamedAlbumResult renameAlbumStep(const QString &rootDir, const QString &albumI
     directory_move::move(root, *library, path::relative(*target, root), path::relative(newPath, root), *admitted);
   }
   preload::dropPreloadForPath(*target);
+  catalog::rebaseAlbum(root, catalog::albumId(root, *target), catalog::albumId(root, newPath));
   if (cleanupDelay > 0 && cleanupOld) {
     const QString old = *target;
     const QString oldName = path::fileName(old);
@@ -710,6 +750,7 @@ RenamedAlbumResult moveAlbum(const QString &rootDir, const QString &albumId, con
     directory_move::move(root, *library, path::relative(*target, root), path::relative(newPath, root), *admitted);
   }
   preload::dropPreloadForPath(*target);
+  catalog::rebaseAlbum(root, catalog::albumId(root, *target), catalog::albumId(root, newPath));
   return renamed(root, *target, newPath, *parent, name);
 }
 

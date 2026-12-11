@@ -25,7 +25,7 @@ public:
   Secret(const Secret &other);
   Secret &operator=(const Secret &other);
   Secret(Secret &&other) noexcept = default;
-  Secret &operator=(Secret &&other) noexcept = default;
+  Secret &operator=(Secret &&other) noexcept;
   ~Secret();
   void wipe();
   const QByteArray &bytes() const { return bytes_; }
@@ -102,7 +102,7 @@ QString newPhysicalName();  // "<26 base32>.r237"
 quint64 sealedSize(quint64 plainSize);  // Size of the file encryptFile() writes for `plainSize` bytes.
 // Encrypts `plain` into a new file `target` (which must not exist). Returns the stored metadata.
 FileMeta encryptFile(const Keys &keys, const QString &plain, const QString &target, const FileMeta &meta);
-void encryptBytes(const Keys &keys, const QByteArray &plain, const QString &target, const FileMeta &meta, bool replace = false);
+void encryptBytes(const Keys &keys, const QByteArray &plain, const QString &target, const FileMeta &meta, bool replace = false, bool durable = true);
 FileMeta readMeta(const Keys &keys, const QString &path);
 void writeMeta(const Keys &keys, const QString &path, const FileMeta &meta);  // Keeps the file's mtime.
 struct DecryptedFile {
@@ -137,7 +137,9 @@ private:
   FileMeta meta_;
   quint64 chunkSize_ = 0, dataOffset_ = 0;
   qint64 cachedChunk_ = -1;
+  qint64 nextFileOffset_ = -1;
   QByteArray chunk_;
+  QByteArray cipherBuf_;
 };
 // Plaintext of `path` when it is an encrypted file of an unlocked vault; nullopt for an ordinary file.
 std::unique_ptr<QIODevice> openPlain(const QString &path);

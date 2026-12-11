@@ -20,6 +20,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#ifdef Q_OS_MACOS
+#include <sys/clonefile.h>
+#endif
 #ifdef Q_OS_LINUX
 #include <sys/syscall.h>
 #endif
@@ -84,7 +87,7 @@ static int rootLength(const QString &p) {
   return !p.isEmpty() && p[0] == QLatin1Char('/') ? 1 : 0;
 #endif
 }
-static QString trimmed(const QString &p) {
+QString trimmed(const QString &p) {
   int end = p.size();
   const int root = rootLength(p);
   while (end > root && isSeparator(p[end - 1])) --end;
@@ -572,21 +575,35 @@ void copyFile(const QString &source, const QString &target) {
   if (!CopyFileW(native(source).c_str(), native(target).c_str(), TRUE)) fail(lastErrorText());
 #else
   if (entryExists(target)) fail(QStringLiteral("File exists (os error 17)"));
+#ifdef Q_OS_MACOS
+  if (::clonefile(native(source).constData(), native(target).constData(), 0) == 0) return;
+#endif
   QFile in(source);
   if (!in.open(QIODevice::ReadOnly)) fail(in.errorString());
-  const int fd = ::open(native(target).constData(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+  const int fd = ::open(native(target).constData(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
   if (fd < 0) fail(errnoText(errno));
-  QFile out;
-  if (!out.open(fd, QIODevice::WriteOnly, QFileDevice::AutoCloseHandle)) {
-    ::close(fd);
-    fail(out.errorString());
+  try {
+    QFile out;
+    if (!out.open(fd, QIODevice::WriteOnly, QFileDevice::AutoCloseHandle)) {
+      ::close(fd);
+      fail(out.errorString());
+    }
+    QByteArray chunk(1 << 20, Qt::Uninitialized);
+    for (;;) {
+      const qint64 n = in.read(chunk.data(), chunk.size());
+      if (n < 0) fail(in.errorString());
+      if (n == 0) break;
+      if (out.write(chunk.constData(), n) != n) fail(out.errorString());
+    }
+    if (in.error() != QFileDevice::NoError) fail(in.errorString());
+    if (!out.flush()) fail(out.errorString());
+    out.close();
+    struct stat st {};
+    if (::stat(native(source).constData(), &st) == 0) ::chmod(native(target).constData(), st.st_mode & 07777);
+  } catch (...) {
+    ::unlink(native(target).constData());
+    throw;
   }
-  QByteArray chunk;
-  while (!(chunk = in.read(1 << 20)).isEmpty())
-    if (out.write(chunk) != chunk.size()) fail(out.errorString());
-  out.close();
-  struct stat st {};
-  if (::stat(native(source).constData(), &st) == 0) ::chmod(native(target).constData(), st.st_mode & 07777);
 #endif
 }
 
@@ -701,7 +718,7 @@ void TempFile::persist(const QString &target) {
       if (now.exists) to->claim(path::fileName(target), *directory_, "published", now);
       fail(QStringLiteral("Published entry changed; preserved with transaction"));
     }
-    to->sync(); directory_->sync(); access_->bindPublished(target, file_, to); path_.clear(); return;
+    to->sync(); access_->bindPublished(target, file_, to); path_.clear(); return;
   }
   renameReplace(path_, target);
   path_.clear();
@@ -728,7 +745,7 @@ void TempFile::persistNoClobber(const QString &target) {
       if (now.exists) to->claim(path::fileName(target), *directory_, "published", now);
       fail(QStringLiteral("Published entry changed; preserved with transaction"));
     }
-    to->sync(); directory_->sync(); access_->bindPublished(target, file_, to); path_.clear(); return;
+    to->sync(); access_->bindPublished(target, file_, to); path_.clear(); return;
   }
   QString error;
   if (!renameNoClobber(path_, target, &error)) fail(error);

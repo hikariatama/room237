@@ -10,6 +10,14 @@ inline constexpr qint64 kQuickTimeEpochOffset = 2082844800;
 std::optional<qint64> quickTimeCreationTime(const QString &path);
 std::optional<qint64> quickTimeCreationTime(QIODevice &input, quint64 length);
 
+struct QuickTimeVideoInfo {
+  std::optional<qint64> creationTime;
+  quint32 width = 0, height = 0;
+  bool hasMetaOverride = false;
+};
+std::optional<QuickTimeVideoInfo> quickTimeVideoInfo(const QString &path);
+std::optional<QuickTimeVideoInfo> quickTimeVideoInfo(QIODevice &input, quint64 length);
+
 struct Exif {
   std::optional<QString> dateTimeOriginal, dateTime;
   std::optional<quint32> orientation;

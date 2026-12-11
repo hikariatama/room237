@@ -20,17 +20,30 @@ cp -R "$OUT/qt-$ARCH/Room237.app" "$APP"
 "$QT_ROOT/bin/macdeployqt" "$APP" -verbose=0
 # macdeployqt does not discover optional image decoders from direct imports.
 mkdir -p "$APP/Contents/PlugIns/imageformats"
-for plugin in "$QT_ROOT"/plugins/imageformats/*.dylib; do
-  [[ ${plugin:t} == libqpdf.dylib ]] || cp "$plugin" "$APP/Contents/PlugIns/imageformats/"
+for plugin in libqgif.dylib libqjpeg.dylib libqwebp.dylib libqtiff.dylib libqico.dylib libqsvg.dylib; do
+  [[ -e "$QT_ROOT/plugins/imageformats/$plugin" ]] && cp "$QT_ROOT/plugins/imageformats/$plugin" "$APP/Contents/PlugIns/imageformats/"
 done
 "$QT_ROOT/bin/macdeployqt" "$APP" -verbose=0
 cp "$FFMPEG_BIN" "$APP/Contents/MacOS/ffmpeg"
 chmod 755 "$APP/Contents/MacOS/ffmpeg"
+FFMPEG_LIB_DIR=${FFMPEG_LIB_DIR:-${FFMPEG_BIN:A:h:h}/lib}
+ff_libs=("$FFMPEG_LIB_DIR"/libavcodec*.dylib(N))
+if (( ${#ff_libs} > 0 )); then
+  rm -f "$APP/Contents/Frameworks"/libav*.dylib(N) "$APP/Contents/Frameworks"/libsw*.dylib(N)
+  cp "$FFMPEG_LIB_DIR"/lib*.dylib "$APP/Contents/Frameworks/"
+  chmod 755 "$APP/Contents/Frameworks"/lib*.dylib
+fi
 mkdir -p "$APP/Contents/Resources/licenses"
 cp "${ROOM237_SBOM:?set ROOM237_SBOM}" "$APP/Contents/Resources/licenses/sbom-core.json"
 cp "$QT_SRC/packaging/THIRD_PARTY_NOTICES.md" "$QT_SRC/LICENSE" "$APP/Contents/Resources/licenses/"
 # Parts macdeployqt copies through plugin dependencies that this app never loads.
-for unused in PlugIns/quick PlugIns/qmltooling PlugIns/sqldrivers Frameworks/QtPdf.framework Frameworks/QtQuick.framework Frameworks/QtQml.framework Frameworks/QtQmlModels.framework Frameworks/QtQmlMeta.framework Frameworks/QtQmlWorkerScript.framework Frameworks/QtSql.framework PlugIns/imageformats/libqpdf.dylib; do
+for unused in PlugIns/quick PlugIns/qmltooling PlugIns/sqldrivers PlugIns/networkinformation \
+  PlugIns/tls/libqopensslbackend.dylib PlugIns/tls/libqcertonlybackend.dylib \
+  PlugIns/multimedia/libdarwinmediaplugin.dylib \
+  PlugIns/imageformats/libqpdf.dylib PlugIns/imageformats/libqicns.dylib PlugIns/imageformats/libqmacheif.dylib \
+  PlugIns/imageformats/libqmacjp2.dylib PlugIns/imageformats/libqtga.dylib PlugIns/imageformats/libqwbmp.dylib \
+  Frameworks/QtPdf.framework Frameworks/QtQuick.framework Frameworks/QtQml.framework Frameworks/QtQmlModels.framework \
+  Frameworks/QtQmlMeta.framework Frameworks/QtQmlWorkerScript.framework Frameworks/QtSql.framework; do
   rm -rf "$APP/Contents/$unused"
 done
 # Only the requested architecture ships; universal Qt frameworks would double the size.
@@ -41,9 +54,11 @@ find "$APP/Contents/Frameworks" "$APP/Contents/PlugIns" -type f | while read -r 
 done
 python3 "$QT_SRC/packaging/sanitize_diagnostics.py" "$APP" "$APP/Contents/Resources/licenses/diagnostic-path-map.json"
 find "$APP/Contents/MacOS" -type f -exec strip -x {} \;
+find "$APP/Contents/PlugIns" -type f -name '*.dylib' -exec strip -x {} \; 2>/dev/null || true
+find "$APP/Contents/Frameworks" -type f \( -name '*.dylib' -o -perm -111 \) -exec strip -x {} \; 2>/dev/null || true
 xattr -cr "$APP"
 # Ad-hoc only: arm64 needs a signature to run at all. No Developer ID signature or notarization.
 codesign --force --deep --sign - --timestamp=none "$APP"
 codesign --verify --deep --strict "$APP"
-tar -C "$APP" -czf "$OUT/Room237-$VERSION-macos-$ARCH.update.tar.gz" .
+GZIP=-9 tar -C "$APP" -czf "$OUT/Room237-$VERSION-macos-$ARCH.update.tar.gz" .
 echo "$APP"

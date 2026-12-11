@@ -6,6 +6,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
+#include <QSet>
 
 namespace core::album_db {
 
@@ -83,8 +84,14 @@ db::Connection connect(const QString &path, bool writable) {
   }
   // Sealed rows are not JSON, so an encrypted root's databases cannot keep the expression index.
   if (!conn.readOnly()) {
-    if (vault::isVaultPath(path::parent(path::parent(path)))) conn.executeBatch(QStringLiteral("DROP INDEX IF EXISTS files_heic_output"));
-    else conn.executeBatch(QStringLiteral("CREATE INDEX IF NOT EXISTS files_heic_output ON files(json_extract(data,'$.heic_conversion.output_name'))"));
+    const bool inVault = vault::isVaultPath(path::parent(path::parent(path)));
+    bool hasIndex = false;
+    {
+      db::Statement idx = conn.prepare(QStringLiteral("SELECT 1 FROM sqlite_master WHERE type='index' AND name='files_heic_output'"));
+      hasIndex = idx.step();
+    }
+    if (inVault && hasIndex) conn.executeBatch(QStringLiteral("DROP INDEX IF EXISTS files_heic_output"));
+    else if (!inVault && !hasIndex) conn.executeBatch(QStringLiteral("CREATE INDEX IF NOT EXISTS files_heic_output ON files(json_extract(data,'$.heic_conversion.output_name'))"));
   }
   return conn;
 }
@@ -184,28 +191,49 @@ static std::optional<FileMetaEntry> getRow(db::Connection &conn, const QString &
   return codec().decode(name, stmt.text(0));
 }
 
-FileReader::FileReader(const QString &path) : conn_(connect(path, false)), path_(path) {}
+struct CodecCache {
+  Codec codec;
+};
+
+FileReader::FileReader(const QString &path) : conn_(connect(path, false)), path_(path), codec_(std::make_unique<CodecCache>(CodecCache{codecFor(path)})) {}
+FileReader::~FileReader() = default;
+FileReader::FileReader(FileReader &&) noexcept = default;
 std::optional<FileMetaEntry> FileReader::get(const QString &name) {
-  Scope scope(path_);
-  return getRow(conn_, name);
+  if (!select_) select_.emplace(conn_.prepare(QStringLiteral("SELECT data FROM files WHERE name=?1")));
+  select_->reset();
+  select_->bind(1, name);
+  if (!select_->step()) return std::nullopt;
+  return codec_->codec.decode(name, select_->text(0));
 }
 
 AlbumMeta subset(const QString &path, const QStringList &names, bool related) {
   Scope scope(path);
   db::Connection conn = connect(path, false);
   AlbumMeta album;
+  if (names.isEmpty()) return album;
+  if (related && codec().vault) {
+    // Scan the table once instead of decrypting every row once per requested name.
+    const QSet<QString> wanted(names.cbegin(), names.cend());
+    db::Statement stmt = conn.prepare(QStringLiteral("SELECT name,data FROM files"));
+    while (stmt.step()) {
+      const QString rowName = stmt.text(0);
+      const FileMetaEntry entry = codec().decode(rowName, stmt.text(1));
+      if (wanted.contains(rowName) || (entry.heicConversion && wanted.contains(entry.heicConversion->outputName)))
+        album.files.insert(rowName, entry);
+    }
+    return album;
+  }
+  db::Statement byName = conn.prepare(QStringLiteral("SELECT data FROM files WHERE name=?1"));
+  std::optional<db::Statement> byHeic;
+  if (related) byHeic.emplace(conn.prepare(QStringLiteral("SELECT name,data FROM files WHERE json_extract(data,'$.heic_conversion.output_name')=?1")));
   for (const QString &name : names) {
-    if (auto entry = getRow(conn, name)) album.files.insert(name, *entry);
-    if (related && codec().vault) {
-      db::Statement stmt = conn.prepare(QStringLiteral("SELECT name,data FROM files"));
-      while (stmt.step()) {
-        const FileMetaEntry entry = codec().decode(stmt.text(0), stmt.text(1));
-        if (entry.heicConversion && entry.heicConversion->outputName == name) album.files.insert(stmt.text(0), entry);
-      }
-    } else if (related) {
-      db::Statement stmt = conn.prepare(QStringLiteral("SELECT name,data FROM files WHERE json_extract(data,'$.heic_conversion.output_name')=?1"));
-      stmt.bind(1, name);
-      while (stmt.step()) album.files.insert(stmt.text(0), codec().decode(stmt.text(0), stmt.text(1)));
+    byName.reset();
+    byName.bind(1, name);
+    if (byName.step()) album.files.insert(name, codec().decode(name, byName.text(0)));
+    if (byHeic) {
+      byHeic->reset();
+      byHeic->bind(1, name);
+      while (byHeic->step()) album.files.insert(byHeic->text(0), codec().decode(byHeic->text(0), byHeic->text(1)));
     }
   }
   return album;
@@ -213,31 +241,45 @@ AlbumMeta subset(const QString &path, const QStringList &names, bool related) {
 
 void publishRows(const QString &path, const Rows &rows) {
   const QString album = path::parent(path::parent(path));
-  if (album.isEmpty()) return;
-  for (auto it = rows.cbegin(); it != rows.cend(); ++it) catalog::publish(album, it.key(), it.value());
+  if (album.isEmpty() || rows.isEmpty()) return;
+  catalog::publishBatch(album, rows);
 }
 
 void patch(const QString &path, const QStringList &names, const AlbumMeta &album) {
   Scope scope(path);
   db::Connection conn = connect(path, true);
   db::Transaction tx(conn);
+  db::Statement upsert = conn.prepare(QStringLiteral("INSERT INTO files(name, data) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET data=excluded.data WHERE files.data<>excluded.data"));
+  db::Statement del = conn.prepare(QStringLiteral("DELETE FROM files WHERE name=?1"));
+  Rows toPublish;
   for (const QString &name : names) {
     auto it = album.files.constFind(name);
-    if (it != album.files.cend()) putRows(conn, Rows{{name, *it}});
-    else conn.execute(QStringLiteral("DELETE FROM files WHERE name=?1"), {name});
+    if (it != album.files.cend()) {
+      upsert.reset();
+      upsert.bind(1, name).bind(2, codec().encode(name, *it)).execute();
+      toPublish.insert(name, *it);
+    } else {
+      del.reset();
+      del.bind(1, name).execute();
+      toPublish.insert(name, FileMetaEntry{});
+    }
   }
   tx.commit();
   const QString dir = path::parent(path::parent(path));
-  if (!dir.isEmpty())
-    for (const QString &name : names) catalog::publish(dir, name, album.files.value(name));
+  if (!dir.isEmpty() && !toPublish.isEmpty()) catalog::publishBatch(dir, toPublish);
 }
 
 void remove(const QString &path, const QStringList &names) {
+  if (names.isEmpty()) return;
   db::Connection conn = connect(path, true);
   db::Transaction tx(conn);
+  db::Statement delFile = conn.prepare(QStringLiteral("DELETE FROM files WHERE name=?1"));
+  db::Statement delPair = conn.prepare(QStringLiteral("DELETE FROM ignored_pairs WHERE a=?1 OR b=?1"));
   for (const QString &name : names) {
-    conn.execute(QStringLiteral("DELETE FROM files WHERE name=?1"), {name});
-    conn.execute(QStringLiteral("DELETE FROM ignored_pairs WHERE a=?1 OR b=?1"), {name});
+    delFile.reset();
+    delFile.bind(1, name).execute();
+    delPair.reset();
+    delPair.bind(1, name).execute();
   }
   tx.commit();
 }
@@ -309,8 +351,8 @@ void replace(const QString &path, const AlbumMeta &album) {
   tx.commit();
   const QString dir = path::parent(path::parent(path));
   if (!dir.isEmpty()) {
-    for (auto it = changed.cbegin(); it != changed.cend(); ++it) catalog::publish(dir, it.key(), it.value());
-    catalog::forget(dir, deleted);
+    if (!changed.isEmpty()) catalog::publishBatch(dir, changed);
+    if (!deleted.isEmpty()) catalog::forget(dir, deleted);
   }
 }
 
@@ -354,15 +396,57 @@ void reseal(const QString &path, bool seal, const QHash<QString, QString> &renam
 }
 
 void renameRow(const QString &path, const QString &from, const QString &to, const FileMetaEntry &value) {
+  renameRowsBatch(path, {{from, to, value}});
+}
+
+FileMetaEntry renameRowInPlace(const QString &path, const QString &from, const QString &to, const std::function<void(FileMetaEntry &)> &modify) {
   Scope scope(path);
   db::Connection conn = connect(path, true);
   db::Transaction tx(conn, db::Behavior::Immediate);
+  FileMetaEntry entry = getRow(conn, to).value_or(getRow(conn, from).value_or(FileMetaEntry{}));
+  modify(entry);
   conn.execute(QStringLiteral("DELETE FROM files WHERE name=?1"), {from});
-  putRows(conn, Rows{{to, value}});
+  conn.execute(QStringLiteral("INSERT INTO files(name, data) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET data=excluded.data WHERE files.data<>excluded.data"),
+               {to, codec().encode(to, entry)});
   conn.execute(QStringLiteral("UPDATE OR IGNORE ignored_pairs SET a=?2 WHERE a=?1"), {from, to});
   conn.execute(QStringLiteral("UPDATE OR IGNORE ignored_pairs SET b=?2 WHERE b=?1"), {from, to});
   conn.execute(QStringLiteral("DELETE FROM ignored_pairs WHERE a=?1 OR b=?1"), {from});
   tx.commit();
+  return entry;
+}
+
+void renameRowsBatch(const QString &path, const std::vector<RowRename> &renames) {
+  if (renames.empty()) return;
+  Scope scope(path);
+  db::Connection conn = connect(path, true);
+  db::Transaction tx(conn, db::Behavior::Immediate);
+  db::Statement delFile = conn.prepare(QStringLiteral("DELETE FROM files WHERE name=?1"));
+  db::Statement upsert = conn.prepare(QStringLiteral("INSERT INTO files(name, data) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET data=excluded.data WHERE files.data<>excluded.data"));
+  db::Statement updA = conn.prepare(QStringLiteral("UPDATE OR IGNORE ignored_pairs SET a=?2 WHERE a=?1"));
+  db::Statement updB = conn.prepare(QStringLiteral("UPDATE OR IGNORE ignored_pairs SET b=?2 WHERE b=?1"));
+  db::Statement delPair = conn.prepare(QStringLiteral("DELETE FROM ignored_pairs WHERE a=?1 OR b=?1"));
+  for (const RowRename &item : renames) {
+    delFile.reset();
+    delFile.bind(1, item.from).execute();
+    upsert.reset();
+    upsert.bind(1, item.to).bind(2, codec().encode(item.to, item.entry)).execute();
+    updA.reset();
+    updA.bind(1, item.from).bind(2, item.to).execute();
+    updB.reset();
+    updB.bind(1, item.from).bind(2, item.to).execute();
+    delPair.reset();
+    delPair.bind(1, item.from).execute();
+  }
+  tx.commit();
+}
+
+Rows readAllFiles(const QString &path) {
+  Scope scope(path);
+  db::Connection conn = connect(path, false);
+  Rows out;
+  db::Statement files = conn.prepare(QStringLiteral("SELECT name, data FROM files"));
+  while (files.step()) out.insert(files.text(0), codec().decode(files.text(0), files.text(1)));
+  return out;
 }
 
 }  // namespace core::album_db

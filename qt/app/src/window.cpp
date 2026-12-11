@@ -1,4 +1,6 @@
 #include "window.h"
+#include <algorithm>
+#include <thread>
 #include <QDirIterator>
 #include <QRegularExpression>
 #include "i18n.h"
@@ -127,7 +129,11 @@ private:
   QString text_;
   qreal fraction_ = 0;
 };
-MainWindow::MainWindow(const QString &profile, const QString &root, const QString &legacyProfile) : model_(&core_), pipeline_(4, envMegabytes("ROOM237_CACHE_MB", 96)), profile_(profile), cliRoot_(root) {
+static QString normalizedRoot(const QString &path) {
+  return path.isEmpty() ? QString() : QDir::cleanPath(path);
+}
+MainWindow::MainWindow(const QString &profile, const QString &root, const QString &legacyProfile)
+    : model_(&core_), pipeline_(std::clamp<int>(int(std::thread::hardware_concurrency()), 4, 12), envMegabytes("ROOM237_CACHE_MB", 96)), profile_(profile), cliRoot_(normalizedRoot(root)) {
   setWindowTitle(QStringLiteral("Room237"));
   setMinimumSize(1000, 450);
   loadUiState();
@@ -192,7 +198,7 @@ MainWindow::MainWindow(const QString &profile, const QString &root, const QStrin
   windowStateTimer_.setSingleShot(true);
   windowStateTimer_.setInterval(0);
   connect(&windowStateTimer_, &QTimer::timeout, this, [this] {
-    viewer_->setSuspended(locked_ || unfocused_ || isMinimized() || !isVisible());
+    viewer_->setSuspended(locked_ || unfocused_ || preload_->isVisible() || isMinimized() || !isVisible());
   });
   updater_ = new Updater(&core_, profile_, this);
   updater_->setAutomatic(ui_.autoUpdate && !QaFence::enabled());
@@ -369,6 +375,7 @@ void MainWindow::buildContent() {
   lockScreen_->hide();
   vaultScreen_ = new VaultUnlock(host_, &core_);
   connect(vaultScreen_, &VaultUnlock::unlocked, this, &MainWindow::onVaultUnlocked);
+  connect(vaultScreen_, &VaultUnlock::changeRoot, this, [this] { pickRootDirectory(QStringLiteral("startup")); });
   vaultRefresh_.setSingleShot(true);
   vaultRefresh_.setInterval(1500);
   connect(&vaultRefresh_, &QTimer::timeout, this, [this] {
@@ -402,22 +409,24 @@ void MainWindow::buildContent() {
   connect(retryRoot_, &QAbstractButton::clicked, this, &MainWindow::showStartScreens);
   connect(pickAnother, &QAbstractButton::clicked, this, pick);
   connect(confirmOpen, &QAbstractButton::clicked, this, [this] {
-    const QString root = privacyEnabled_ && !ui_.decoyRoot.isEmpty() ? ui_.decoyRoot : effectiveRoot();
+    const QString fallback = effectiveRoot().isEmpty() ? cliRoot_ : effectiveRoot();
+    const QString root = privacyEnabled_ && !ui_.decoyRoot.isEmpty() ? ui_.decoyRoot : fallback;
     if (!rootAllowed(root)) return;
     if (privacyEnabled_ && !ui_.decoyRoot.isEmpty()) displayDecoy_ = true;
     decoyVault_.clear();
     allowOpen_ = true;
     confirmScreen_->hide();
-    openRoot(effectiveRoot());
+    openRoot(effectiveRoot().isEmpty() ? cliRoot_ : effectiveRoot());
   });
   // A secondary click on Open always shows the real library.
   confirmOpen->setContextMenuPolicy(Qt::CustomContextMenu);
   connect(confirmOpen, &QWidget::customContextMenuRequested, this, [this] {
-    if (!rootAllowed(ui_.rootDir)) return;
+    const QString target = ui_.rootDir.isEmpty() ? cliRoot_ : ui_.rootDir;
+    if (!rootAllowed(target)) return;
     displayDecoy_ = false;
     allowOpen_ = true;
     confirmScreen_->hide();
-    openRoot(effectiveRoot());
+    openRoot(target);
   });
   connect(&model_, &GalleryModel::albumsChanged, this, &MainWindow::rebuildTree);
   connect(&model_, &GalleryModel::albumsChanged, this, &MainWindow::updateStatus);
@@ -599,13 +608,13 @@ void MainWindow::buildActions() {
 #else
   QAction *remove = add(QKeySequence(Qt::Key_Delete), removeSelected, "hotkeys.deleteSelection");
 #endif
-  QAction *refreshAction = add(QKeySequence::Refresh, [this] { refresh(); }, "menu.refresh");
+  QAction *refreshAction = add(QKeySequence::Refresh, [this] { if (galleryKeysAllowed()) refresh(); }, "menu.refresh");
   QAction *settings = add(QKeySequence(Qt::CTRL | Qt::Key_Comma), [this] { openSettings(); }, "settings.title");
   settings->setMenuRole(QAction::PreferencesRole);
   QAction *fullscreen = add(QKeySequence::FullScreen, [this] { isFullScreen() ? showNormal() : showFullScreen(); }, "viewer.fullscreen");
-  QAction *grid = add(QKeySequence(Qt::CTRL | Qt::Key_1), [this] { setLayoutKind(QStringLiteral("default")); }, "layout.grid");
-  QAction *masonry = add(QKeySequence(Qt::CTRL | Qt::Key_2), [this] { setLayoutKind(QStringLiteral("masonry")); }, "layout.masonry");
-  QAction *apple = add(QKeySequence(Qt::CTRL | Qt::Key_3), [this] { setLayoutKind(QStringLiteral("apple")); }, "layout.apple");
+  QAction *grid = add(QKeySequence(Qt::CTRL | Qt::Key_1), [this] { if (galleryKeysAllowed()) setLayoutKind(QStringLiteral("default")); }, "layout.grid");
+  QAction *masonry = add(QKeySequence(Qt::CTRL | Qt::Key_2), [this] { if (galleryKeysAllowed()) setLayoutKind(QStringLiteral("masonry")); }, "layout.masonry");
+  QAction *apple = add(QKeySequence(Qt::CTRL | Qt::Key_3), [this] { if (galleryKeysAllowed()) setLayoutKind(QStringLiteral("apple")); }, "layout.apple");
   QAction *importFiles = add(QKeySequence(Qt::CTRL | Qt::Key_O), [this] {
     if (!galleryKeysAllowed() || model_.favoritesAlbum || model_.album.isEmpty()) return;
     const QStringList files = QFileDialog::getOpenFileNames(this, t("menu.importFiles"));
@@ -1027,7 +1036,7 @@ bool MainWindow::clearDecoy() {
 }
 bool MainWindow::openRoot(const QString &root, QString album) {
   if (!rootAllowed(root)) return false;
-  const QString active = QaFence::enabled() ? QFileInfo(root).canonicalFilePath() : root;
+  const QString active = normalizedRoot(QaFence::enabled() ? QFileInfo(root).canonicalFilePath() : root);
   if (!rootAllowed(active)) return false;
   if (!QFileInfo(active).isDir()) {
     // Switching from an open library keeps it; with nothing open the start screen explains what is missing.
@@ -1047,11 +1056,14 @@ bool MainWindow::openRoot(const QString &root, QString album) {
   }
   // Leaving an encrypted root locks it: its keys and decrypted copies do not outlive the visit.
   if (!vaultRoot_.isEmpty() && vaultRoot_ != active) {
-    core_.call(QStringLiteral("vault_lock"), {{QStringLiteral("root"), vaultRoot_}});
+    core::vault_ops::lock(vaultRoot_);
     pipeline_.clear();
     tree_->dropIcons();
     SecureMedia::clearExports();
     removePasteFolders();
+  } else if (!vaultRoot_.isEmpty() && !vault.value(QLatin1String("vault")).toBool()) {
+    // Encryption was just removed from the active root: drop any temporary decrypted export copies.
+    SecureMedia::clearExports();
   }
   if (active != model_.root) {
     dropVaultPass();
@@ -1105,11 +1117,22 @@ bool MainWindow::openRoot(const QString &root, QString album) {
   return true;
 }
 void MainWindow::refreshFavoriteCounts() {
-  model_.refreshFavoriteCount();
-  core_.call(QStringLiteral("favorite_counts"), {{QStringLiteral("rootDir"), model_.root}}, [this](const QJsonValue &value, const QString &) {
+  const quint64 epoch = rootEpoch_;
+  core_.call(QStringLiteral("favorite_counts"), {{QStringLiteral("rootDir"), model_.root}}, [this, epoch](const QJsonValue &value, const QString &) {
+    if (epoch != rootEpoch_) return;
     favoriteCounts_.clear();
+    int total = 0;
     const QJsonObject counts = value.toObject();
-    for (auto it = counts.begin(); it != counts.end(); ++it) favoriteCounts_.insert(it.key(), it.value().toInt());
+    for (auto it = counts.begin(); it != counts.end(); ++it) {
+      const int n = it.value().toInt();
+      favoriteCounts_.insert(it.key(), n);
+      total += n;
+    }
+    if (value.isDouble()) total = value.toInt();
+    if (total != model_.favoriteCount) {
+      model_.favoriteCount = total;
+      rebuildTree();
+    }
     updateHeader();
   });
 }
@@ -1288,7 +1311,9 @@ void MainWindow::openViewer(int index) {
     return;
   }
   // Index outside the retained window: resolve through the catalog.
-  core_.call(QStringLiteral("get_viewer_media"), {{QStringLiteral("query"), model_.query()}, {QStringLiteral("index"), index}}, [this, index](const QJsonValue &result, const QString &) {
+  const quint64 epoch = rootEpoch_;
+  core_.call(QStringLiteral("get_viewer_media"), {{QStringLiteral("query"), model_.query()}, {QStringLiteral("index"), index}}, [this, epoch, index](const QJsonValue &result, const QString &error) {
+    if (epoch != rootEpoch_ || locked_ || unfocused_ || vaultScreen_->isVisible() || !error.isEmpty() || !result.isObject()) return;
     viewerIndex_ = index;
     viewer_->setPosition(index, model_.total());
     viewer_->showItem(mediaFromJson(result.toObject()));
@@ -1367,7 +1392,7 @@ void MainWindow::scheduleReconcile(const QString &directory) {
   if (relative.endsWith(QLatin1Char('/'))) relative.chop(1);
   if (relative == QLatin1String(".") || relative.isEmpty() || !model_.albumById(relative)) reconcileRoot_ = true;
   else reconcileAlbums_.insert(relative);
-  if (!reconcileTimer_.isActive()) reconcileTimer_.start();
+  if (!reconcileTimer_.isActive()) reconcileTimer_.start(150);
 }
 void MainWindow::reconcileNow() {
   if (closing_) return;
@@ -1382,13 +1407,17 @@ void MainWindow::reconcileNow() {
   const bool root = reconcileRoot_;
   reconcileAlbums_.clear();
   reconcileRoot_ = false;
+  const quint64 epoch = rootEpoch_;
   if (root) {
-    core_.call(QStringLiteral("get_albums_detached"), {{QStringLiteral("rootDir"), model_.root}}, [this](const QJsonValue &value, const QString &) {
+    core_.call(QStringLiteral("get_albums_detached"), {{QStringLiteral("rootDir"), model_.root}}, [this, epoch](const QJsonValue &value, const QString &) {
+      if (epoch != rootEpoch_) return;
       QSet<QString> known, found;
       for (const AlbumInfo &album : model_.albums) known.insert(album.id);
       for (const auto &row : value.toArray()) found.insert(row.toObject().value(QLatin1String("relative_path")).toString());
       if (known == found) return;
-      core_.call(QStringLiteral("rescan_inventory"), {{QStringLiteral("rootDir"), model_.root}}, [this](const QJsonValue &, const QString &) { model_.refreshAlbums(); });
+      core_.call(QStringLiteral("rescan_inventory"), {{QStringLiteral("rootDir"), model_.root}}, [this, epoch](const QJsonValue &, const QString &) {
+        if (epoch == rootEpoch_) model_.refreshAlbums();
+      });
     });
   }
   const qint64 now = reconcileClock_.elapsed();
@@ -1402,10 +1431,11 @@ void MainWindow::reconcileNow() {
       continue;
     }
     lastReconcile_.insert(album, now);
-    core_.call(QStringLiteral("reconcile_album"), {{QStringLiteral("rootDir"), model_.root}, {QStringLiteral("albumId"), album}}, [this, album](const QJsonValue &changed, const QString &error) {
-      if (!error.isEmpty() || !changed.toBool()) return;
+    core_.call(QStringLiteral("reconcile_album"), {{QStringLiteral("rootDir"), model_.root}, {QStringLiteral("albumId"), album}}, [this, epoch, album](const QJsonValue &changed, const QString &error) {
+      if (epoch != rootEpoch_ || !error.isEmpty() || !changed.toBool()) return;
       // In this order: the refresh may find that the album has moved, and a query by the old name reads nothing.
-      model_.refreshAlbums([this, album] {
+      model_.refreshAlbums([this, epoch, album] {
+        if (epoch != rootEpoch_) return;
         if ((album == model_.album && model_.albumById(album)) || model_.favoritesAlbum) model_.reload({}, true);
       });
     });
@@ -1461,16 +1491,27 @@ void MainWindow::moveItems(const QVector<MediaItem> &items, const QString &targe
   for (auto it = byAlbum.cbegin(); it != byAlbum.cend(); ++it)
     for (int i = 0; i < it.value().size(); i += 300) batches->push_back(it.value().mid(i, 300));
   auto step = std::make_shared<std::function<void(int)>>();
-  auto finish = [this, done, toast, count, touched](const QString &error) {
+  const quint64 epoch = rootEpoch_;
+  auto finish = [this, done, toast, count, touched, epoch](const QString &error) {
     if (error.isEmpty()) toasts_->update(toast, ToastHost::Success, I18n::n("toast.moveMedia.success", count));
     else toasts_->update(toast, ToastHost::Error, I18n::n("toast.moveMedia.failed", count));
     markBusy(touched, -1);
+    if (epoch != rootEpoch_) {
+      gallery_->settleRemoval();
+      if (done) done(error);
+      return;
+    }
     afterMutation(touched, [this, done, error] {
       gallery_->settleRemoval();
       if (done) done(error);
     });
   };
   *step = [=, this](int n) {
+    if (epoch != rootEpoch_) {
+      QTimer::singleShot(0, [step] { *step = nullptr; });
+      finish(QStringLiteral("library closed"));
+      return;
+    }
     if (n >= batches->size()) {
       QTimer::singleShot(0, [step] { *step = nullptr; });
       finish({});
@@ -1513,16 +1554,27 @@ void MainWindow::deleteItems(const QVector<MediaItem> &items, std::function<void
   }
   markBusy(touched, 1);
   auto step = std::make_shared<std::function<void(int)>>();
-  auto finish = [this, done, toast, count, touched](const QString &error) {
+  const quint64 epoch = rootEpoch_;
+  auto finish = [this, done, toast, count, touched, epoch](const QString &error) {
     if (error.isEmpty()) toasts_->update(toast, ToastHost::Success, I18n::n("toast.deleteMedia.success", count));
     else toasts_->update(toast, ToastHost::Error, I18n::n("toast.deleteMedia.failed", count));
     markBusy(touched, -1);
+    if (epoch != rootEpoch_) {
+      gallery_->settleRemoval();
+      if (done) done(error);
+      return;
+    }
     afterMutation(touched, [this, done, error] {
       gallery_->settleRemoval();
       if (done) done(error);
     });
   };
   *step = [=, this](int n) {
+    if (epoch != rootEpoch_) {
+      QTimer::singleShot(0, [step] { *step = nullptr; });
+      finish(QStringLiteral("library closed"));
+      return;
+    }
     if (n >= queue->size()) {
       QTimer::singleShot(0, [step] { *step = nullptr; });
       finish({});
@@ -1685,7 +1737,7 @@ void MainWindow::runImport(const ImportPlan &plan, const QString &albumId, std::
       continue;
     }
     if (!it.key().isEmpty()) touched << QDir(model_.root).relativeFilePath(target);
-    for (int i = 0; i < it.value().size(); i += 32) batches.push_back({target, it.value().mid(i, 32)});
+    for (int i = 0; i < it.value().size(); i += 128) batches.push_back({target, it.value().mid(i, 128)});
     count += it.value().size();
   }
   count += unplaced;
@@ -1749,8 +1801,8 @@ void MainWindow::runImport(const ImportPlan &plan, const QString &albumId, std::
       if (!error.isEmpty()) {
         qWarning("import: %s", qPrintable(error));
         *failed += batch.size();
-      } else if (target == directory && albumId == model_.album && index + 1 < batches.size()) {
-        // Files of a long import show up batch by batch; the catalog already lists them.
+      } else if (target == directory && albumId == model_.album && index == 0 && batches.size() > 1) {
+        // Show the first batch right away; the final reconcile loads the rest without spamming reloads per batch.
         model_.reload({}, true);
       }
       (*step)(index + 1);
@@ -2099,7 +2151,7 @@ SettingsCallbacks MainWindow::settingsCallbacks() {
   c.scroll60 = [this] { return ui_.scroll60; };
   c.showRootControls = !displayDecoy_ && !locked_;
   c.vaultState = [this]() -> QString {
-    if (displayDecoy_ || model_.root.isEmpty()) return QStringLiteral("none");
+    if (displayDecoy_ || model_.root.isEmpty()) return {};
     const QJsonObject status = vaultStatus(model_.root);
     if (status.value(QLatin1String("nested")).toBool()) return QStringLiteral("nested");
     if (!status.value(QLatin1String("vault")).toBool()) return QStringLiteral("none");
@@ -2159,6 +2211,7 @@ void MainWindow::setLocked(bool locked) {
   if (locked == locked_) return;
   locked_ = locked;
   if (locked) {
+    viewer_->setSuspended(true);
     Popover::closeAll(host_);
     lockFade_.stop();
     lockScreen_->setGraphicsEffect(nullptr);
@@ -2190,6 +2243,7 @@ void MainWindow::setUnfocused(bool unfocused) {
   if (unfocused == unfocused_) return;
   unfocused_ = unfocused;
   if (unfocused) {
+    viewer_->setSuspended(true);
     Popover::closeAll(host_);
     shield_->showFrom(host_);
   } else {
@@ -2253,7 +2307,8 @@ void MainWindow::setDebuggerVisible(bool visible) {
     auto *clear = action(QStringLiteral("Clear room237 artifacts"), "trash", TextButton::Danger);
     connect(clear, &QAbstractButton::clicked, this, [this, clear] {
       clear->setBusy(true);
-      core_.call(QStringLiteral("clear_room237_artifacts"), {{QStringLiteral("rootDir"), effectiveRoot()}}, [this](const QJsonValue &, const QString &error) {
+      core_.call(QStringLiteral("clear_room237_artifacts"), {{QStringLiteral("rootDir"), effectiveRoot()}}, [this, clear](const QJsonValue &, const QString &error) {
+        clear->setBusy(false);
         if (!error.isEmpty()) return showToast(1, error);
         setDebuggerVisible(false);
         resetRoot();
@@ -2388,7 +2443,7 @@ bool MainWindow::eventFilter(QObject *object, QEvent *event) {
   auto *widget = static_cast<QWidget *>(object);
   if (widget->window() != this) return false;
   // An ignored key travels up the parents as the same event; the sequence below must see it once.
-  if (key->timestamp() == lastKeyStamp_ && key->key() == lastKey_) return false;
+  if (key->timestamp() != 0 && key->timestamp() == lastKeyStamp_ && key->key() == lastKey_) return false;
   lastKeyStamp_ = key->timestamp();
   lastKey_ = key->key();
   // While the processing screen is up, keys reach only its own controls; the lock and unlock screens stay above it.
@@ -2543,6 +2598,9 @@ bool MainWindow::refuseDuringVaultPass(const std::function<void(QString)> &done)
 // previews and copies are dropped, and an import still running stops.
 void MainWindow::closeRoom() {
   dropVaultPass();
+  preload_->finish();
+  preloadRunning_ = false;
+  batchRunning_ = false;
   rootEpoch_++;
   reconcileTimer_.stop();
   reconcileAlbums_.clear();
@@ -2551,7 +2609,7 @@ void MainWindow::closeRoom() {
   coverRefresh_.stop();
   duplicateProbe_.stop();
   vaultRefresh_.stop();
-  if (!vaultRoot_.isEmpty()) core_.call(QStringLiteral("vault_lock"), {{QStringLiteral("root"), vaultRoot_}});
+  if (!vaultRoot_.isEmpty()) core::vault_ops::lock(vaultRoot_);
   Popover::closeAll(host_);
   viewer_->closeViewer();
   if (duplicatesVisible()) showDuplicates(false);
@@ -2565,6 +2623,10 @@ void MainWindow::closeRoom() {
   model_.album.clear();
   model_.favoritesAlbum = false;
   model_.albums.clear();
+  model_.favoriteCount = 0;
+  favoriteCounts_.clear();
+  hashDone_ = hashTotal_ = 0;
+  updateHashing();
   model_.reload();
   albumsReady_ = false;
   rebuildTree();
@@ -2578,6 +2640,8 @@ void MainWindow::closeRoom() {
   allowOpen_ = false;
   vaultReport_ = 0;
   vaultPhase_.clear();
+  updateHeader();
+  updateStatus();
   updatePrivacySurface();
 }
 void MainWindow::lockVault() {
@@ -2617,7 +2681,8 @@ void MainWindow::resumeEncryption() {
   core_.call(QStringLiteral("vault_encrypt"), {{QStringLiteral("root"), root}}, [this, root](const QJsonValue &value, const QString &error) {
     if (!error.isEmpty()) return showToast(1, error);
     if (vaultRoot_ != root) return;
-    showVaultToast(t("security.toast.encrypting"), value.toObject().value(QLatin1String("report")).toInt(-1));
+    const QJsonObject obj = value.toObject();
+    showVaultToast(t("security.toast.encrypting"), obj.contains(QLatin1String("report")) ? obj.value(QLatin1String("report")).toInt(-1) : -1);
   });
 }
 void MainWindow::removeEncryption() {
@@ -2636,10 +2701,10 @@ void MainWindow::replaceFactor() {
   openCentered(panel);
 }
 void MainWindow::onVaultProgress(const QJsonObject &o) {
-  const QString root = o.value(QLatin1String("root")).toString(), phase = o.value(QLatin1String("phase")).toString();
+  const QString root = normalizedRoot(o.value(QLatin1String("root")).toString()), phase = o.value(QLatin1String("phase")).toString();
   const int done = o.value(QLatin1String("done")).toInt(), total = o.value(QLatin1String("total")).toInt();
   // Removal can finish after a lock: keep the library closed and require an explicit open, since its password is gone.
-  if (phase == QLatin1String("decrypted") && vaultScreen_->isVisible() && vaultScreen_->root() == root) {
+  if (phase == QLatin1String("decrypted") && vaultScreen_->isVisible() && normalizedRoot(vaultScreen_->root()) == root) {
     vaultScreen_->hide();
     confirmScreen_->setTexts(t("confirmOpen.title"), t("confirmOpen.subtitle", {{"folder", QFileInfo(root).fileName().toHtmlEscaped()}}));
     confirmScreen_->setGeometry(host_->rect());
@@ -2648,7 +2713,7 @@ void MainWindow::onVaultProgress(const QJsonObject &o) {
     updatePrivacySurface();
     return;
   }
-  if (root != model_.root) return;
+  if (root != normalizedRoot(model_.root)) return;
   const bool running = phase == QLatin1String("encrypting") || phase == QLatin1String("decrypting");
   if (running) {
     vaultPass_ = true;
@@ -2719,6 +2784,7 @@ void MainWindow::applyExportGate() {
 void MainWindow::setProcessing(bool processing) {
   // Nothing in the room can be reached while it is being indexed or encrypted: no panels, no shortcuts.
   if (processing) {
+    viewer_->setSuspended(true);
     Popover::closeAll(host_);
     disabledActions_.clear();
     for (QAction *action : actions())
@@ -2734,5 +2800,6 @@ void MainWindow::setProcessing(bool processing) {
   }
   for (QAction *action : std::exchange(disabledActions_, {}))
     if (action) action->setEnabled(true);
+  windowStateTimer_.start();
   offerEncryption();
 }

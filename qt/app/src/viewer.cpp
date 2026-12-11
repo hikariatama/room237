@@ -371,6 +371,7 @@ Viewer::Viewer(QWidget *parent) : QWidget(parent) {
 }
 Viewer::~Viewer() {
   generation_++;
+  releasePlayer();
   decoders_.clear();
   decoders_.waitForDone();  // A decode in flight may still post to this object.
 }
@@ -384,6 +385,7 @@ QJsonObject Viewer::videoChromeState() const {
   return out;
 }
 bool Viewer::eventFilter(QObject *object, QEvent *event) {
+  if (suspended_) return QWidget::eventFilter(object, event);
   // Space on a focused chrome button does not press it; it acts on the viewer.
   if (open_ && event->type() == QEvent::KeyPress && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Space && object->isWidgetType() && object != this && isAncestorOf(static_cast<QWidget *>(object))) {
     setFocus();
@@ -615,16 +617,28 @@ void Viewer::prefetch(const MediaItem &item) {
   decoders_.start([this, path, box, generation] {
     if (generation != generation_.load()) return;
     QImage fit = decodeForDisplay(path, box);
-    QMetaObject::invokeMethod(this, [this, path, fit = std::move(fit)] {
-      if (fit.isNull() || !open_ || path == item_.path()) return;
+    QMetaObject::invokeMethod(this, [this, generation, path, fit = std::move(fit)] {
+      if (generation != generation_.load() || fit.isNull() || !open_ || path == item_.path()) return;
       keepDecoded(path, fit);
     }, Qt::QueuedConnection);
   }, -1);
+}
+static bool webpMightAnimate(const QByteArray &head) {
+  if (head.size() < 21) return false;
+  if (head.mid(0, 4) != "RIFF" || head.mid(8, 4) != "WEBP") return false;
+  const QByteArray chunk = head.mid(12, 4);
+  if (chunk == "VP8 " || chunk == "VP8L") return false;
+  if (chunk == "VP8X") return (static_cast<unsigned char>(head[20]) & 0x02) != 0;
+  return true;
 }
 void Viewer::startAnimation() {
   std::shared_ptr<QBuffer> plain;
   std::shared_ptr<QImageReader> reader;
   if (SecureMedia::isSealed(item_.path())) {
+    if (item_.extension() == QLatin1String("webp")) {
+      std::unique_ptr<QIODevice> probe = SecureMedia::open(item_.path());
+      if (!probe || !webpMightAnimate(probe->read(32))) return;
+    }
     plain = std::make_shared<QBuffer>();
     plain->setData(SecureMedia::read(item_.path()));
     plain->open(QIODevice::ReadOnly);
@@ -706,11 +720,16 @@ void Viewer::animationStep() {
   requestAnimationFrame();
 }
 void Viewer::setSuspended(bool suspended) {
-  // The controls are their own window: they must not stay above the lock screen or the privacy shield.
-  if (suspended) videoBar_->hide();
-  else if (open_ && item_.isVideo && chromeShown_) {
-    placeVideoBar();
-    videoBar_->show();
+  // The controls and native video surface must not stay above the lock screen or the privacy shield.
+  if (suspended) {
+    videoBar_->hide();
+    if (video_) video_->hide();
+  } else if (open_ && item_.isVideo && !failed_) {
+    if (video_) video_->show();
+    if (chromeShown_) {
+      placeVideoBar();
+      videoBar_->show();
+    }
   }
   if (suspended == suspended_) return;
   suspended_ = suspended;
@@ -834,6 +853,7 @@ void Viewer::startVideo() {
     sealedVideo_ = std::move(device);
   } else {
     player_->setSource(QUrl::fromLocalFile(item_.path()));
+    sealedVideo_.reset();
   }
   if (!suspended_) player_->play();
   else resumeVideo_ = true;
@@ -880,7 +900,13 @@ void Viewer::releasePlayer() {
 }
 void Viewer::showFailure() {
   failed_ = true;
+  if (player_) {
+    player_->stop();
+    player_->setSource({});
+    sealedVideo_.reset();
+  }
   if (video_) video_->hide();
+  videoBar_->hide();
   failureBox_->show();
   failureBox_->raise();
   layoutChrome();
@@ -1040,6 +1066,7 @@ void Viewer::zoomAt(double target, QPointF focal) {
 }
 void Viewer::setZoom(double zoom) { zoomAt(zoom, mediaArea().center()); }
 void Viewer::keyPressEvent(QKeyEvent *event) {
+  if (suspended_) return;
   const bool command = event->modifiers() & (Qt::ControlModifier | Qt::MetaModifier);
   switch (event->key()) {
     case Qt::Key_Equal:

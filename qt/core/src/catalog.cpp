@@ -49,14 +49,17 @@ QString lastComponent(const QString &id) { return id.section(QLatin1Char('/'), -
 // An encrypted root keeps its index in memory only: names, dates and blur previews never reach the disk.
 std::mutex memoryMutex;
 std::map<QString, std::unique_ptr<db::Connection>> memoryKeepers;
+std::mutex schemaInitMutex;
+QSet<QString> initializedSchemas;
 
 struct Database { QString path; bool memory; };
 Database databaseFor(const QString &root, const QString &dir) {
+  const QString key = tryCanonical(root).value_or(path::trimmed(root));
   if (nestedInVault(root)) {
     // An empty index that is never scanned: the folder shows nothing.
-    const QString uri = QStringLiteral("file:room237-nested-%1?mode=memory&cache=shared").arg(sha256Hex(root.toUtf8()).left(16));
+    const QString uri = QStringLiteral("file:room237-nested-%1?mode=memory&cache=shared").arg(sha256Hex(key.toUtf8()).left(16));
     std::lock_guard lock(memoryMutex);
-    auto &keeper = memoryKeepers[root];
+    auto &keeper = memoryKeepers[key];
     if (!keeper) keeper = std::make_unique<db::Connection>(uri, db::Open::Create, db::TemporaryStorage::Memory);
     return {uri, true};
   }
@@ -65,7 +68,7 @@ Database databaseFor(const QString &root, const QString &dir) {
   if (!keys) fail(QStringLiteral("This library is locked"));
   const QString uri = QStringLiteral("file:room237-vault-%1?mode=memory&cache=shared").arg(keys->id);
   std::lock_guard lock(memoryMutex);
-  auto &keeper = memoryKeepers[root];
+  auto &keeper = memoryKeepers[key];
   if (!keeper) keeper = std::make_unique<db::Connection>(uri, db::Open::Create, db::TemporaryStorage::Memory);
   return {uri, true};
 }
@@ -99,41 +102,54 @@ db::Connection open(const QString &root) {
   if (!path::isAbsolute(root) || !isDir(root)) fail(QStringLiteral("Library root is not a directory: %1").arg(root));
   const QString dir = path::join(root, kDirectory);
   const Database database = databaseFor(root, dir);
+  const bool existed = database.memory || isFile(database.path);
   if (!database.memory && !exists(dir)) createDir(dir);
   db::Connection conn(database.path, db::Open::Create, database.memory ? db::TemporaryStorage::Memory : db::TemporaryStorage::Default);
   conn.busyTimeout(30000);
-  conn.executeBatch(QStringLiteral(
-      "PRAGMA cache_size=-2048; PRAGMA temp.cache_size=-2048; PRAGMA mmap_size=0;"
-      "CREATE TABLE IF NOT EXISTS media (album TEXT NOT NULL, name TEXT NOT NULL, meta TEXT NOT NULL, favorite INTEGER NOT NULL, added INTEGER NOT NULL, shoot INTEGER NOT NULL, blur_preview TEXT, seen INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(album,name));"
-      "CREATE INDEX IF NOT EXISTS media_name ON media(album,name COLLATE NOCASE,name);"
-      "CREATE INDEX IF NOT EXISTS media_added ON media(album,added,name);"
-      "CREATE INDEX IF NOT EXISTS media_shoot ON media(album,shoot,name);"
-      "CREATE INDEX IF NOT EXISTS media_favorites ON media(favorite,album,name);"
-      "CREATE TABLE IF NOT EXISTS scanned (album TEXT PRIMARY KEY, generation INTEGER NOT NULL,signature TEXT NOT NULL DEFAULT '');"));
-  if (!database.memory) conn.executeBatch(QStringLiteral("PRAGMA temp_store=FILE"));
-  auto hasColumn = [&](const char *sql) {
-    try {
-      conn.prepare(QString::fromLatin1(sql));
-      return true;
-    } catch (const Error &) {
-      return false;
-    }
-  };
-  if (!hasColumn("SELECT signature FROM scanned LIMIT 0")) conn.execute(QStringLiteral("ALTER TABLE scanned ADD COLUMN signature TEXT NOT NULL DEFAULT ''"));
-  if (!hasColumn("SELECT label FROM media LIMIT 0")) {
-    try {
-      conn.execute(QStringLiteral("ALTER TABLE media ADD COLUMN label TEXT"));
-    } catch (const Error &) {
-      if (!hasColumn("SELECT label FROM media LIMIT 0")) throw;
-    }
+  if (database.memory) {
+    conn.executeBatch(QStringLiteral("PRAGMA cache_size=-8192; PRAGMA temp.cache_size=-4096; PRAGMA mmap_size=0;"));
+  } else {
+    conn.executeBatch(QStringLiteral("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16384; PRAGMA temp.cache_size=-4096; PRAGMA mmap_size=0;"));
   }
-  if (!hasColumn("SELECT blur_preview FROM media LIMIT 0")) {
-    try {
-      conn.execute(QStringLiteral("ALTER TABLE media ADD COLUMN blur_preview TEXT"));
-    } catch (const Error &) {
-      // Another indexing worker may have completed the migration first.
-      if (!hasColumn("SELECT blur_preview FROM media LIMIT 0")) throw;
+  bool needSchema = !existed;
+  if (!needSchema) {
+    std::lock_guard lock(schemaInitMutex);
+    needSchema = !initializedSchemas.contains(database.path);
+  }
+  if (needSchema) {
+    conn.executeBatch(QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS media (album TEXT NOT NULL, name TEXT NOT NULL, meta TEXT NOT NULL, favorite INTEGER NOT NULL, added INTEGER NOT NULL, shoot INTEGER NOT NULL, blur_preview TEXT, seen INTEGER NOT NULL DEFAULT 0, label TEXT, PRIMARY KEY(album,name));"
+        "CREATE INDEX IF NOT EXISTS media_name ON media(album,name COLLATE NOCASE,name);"
+        "CREATE INDEX IF NOT EXISTS media_added ON media(album,added,name);"
+        "CREATE INDEX IF NOT EXISTS media_shoot ON media(album,shoot,name);"
+        "CREATE INDEX IF NOT EXISTS media_favorites ON media(favorite,album,name);"
+        "CREATE TABLE IF NOT EXISTS scanned (album TEXT PRIMARY KEY, generation INTEGER NOT NULL,signature TEXT NOT NULL DEFAULT '');"));
+    auto hasColumn = [&](const char *sql) {
+      try {
+        conn.prepare(QString::fromLatin1(sql));
+        return true;
+      } catch (const Error &) {
+        return false;
+      }
+    };
+    if (!hasColumn("SELECT signature FROM scanned LIMIT 0")) conn.execute(QStringLiteral("ALTER TABLE scanned ADD COLUMN signature TEXT NOT NULL DEFAULT ''"));
+    if (!hasColumn("SELECT label FROM media LIMIT 0")) {
+      try {
+        conn.execute(QStringLiteral("ALTER TABLE media ADD COLUMN label TEXT"));
+      } catch (const Error &) {
+        if (!hasColumn("SELECT label FROM media LIMIT 0")) throw;
+      }
     }
+    if (!hasColumn("SELECT blur_preview FROM media LIMIT 0")) {
+      try {
+        conn.execute(QStringLiteral("ALTER TABLE media ADD COLUMN blur_preview TEXT"));
+      } catch (const Error &) {
+        // Another indexing worker may have completed the migration first.
+        if (!hasColumn("SELECT blur_preview FROM media LIMIT 0")) throw;
+      }
+    }
+    std::lock_guard lock(schemaInitMutex);
+    initializedSchemas.insert(database.path);
   }
   conn.scalarFunction("album_label", 1, [](const std::vector<db::Value> &args) -> db::Value {
     const QString *album = std::get_if<QString>(&args[0]);
@@ -168,13 +184,25 @@ void removePending(const QString &root, const QString &id, const Directory *admi
   if (pending) pending->removeFileIfPresent(sha256Hex(id.toUtf8()));
 }
 
-void put(db::Connection &conn, const QString &album, const QString &name, const QString &path, const FileMetaEntry &entry, std::optional<qint64> seen) {
+struct PutStatements {
+  db::Statement upsert;
+  db::Statement del;
+  explicit PutStatements(db::Connection &conn)
+      : upsert(conn.prepare(QStringLiteral(
+            "INSERT INTO media(album,name,meta,favorite,added,shoot,seen,blur_preview,label) VALUES(?1,?2,?3,?4,?5,?6,coalesce(?7,0),?8,?9) "
+            "ON CONFLICT(album,name) DO UPDATE SET meta=excluded.meta,favorite=excluded.favorite,added=excluded.added,shoot=excluded.shoot,seen=coalesce(?7,media.seen),blur_preview=excluded.blur_preview,label=excluded.label "
+            "WHERE media.blur_preview IS NOT excluded.blur_preview OR media.meta<>excluded.meta OR media.favorite<>excluded.favorite OR media.added<>excluded.added OR media.shoot<>excluded.shoot OR media.label IS NOT excluded.label OR (?7 IS NOT NULL AND media.seen<>excluded.seen)"))),
+        del(conn.prepare(QStringLiteral("DELETE FROM media WHERE album=?1 AND name=?2"))) {}
+};
+
+void putPrepared(PutStatements &stmts, const QString &album, const QString &name, const QString &path, const FileMetaEntry &entry, std::optional<qint64> seen) {
   QString albumDir = path::parent(path);
   if (albumDir.isEmpty()) albumDir = path;
   if (!constants::isMedia(path) || (path::hasExtension(path, {"heic"}) && metadata::heicHiddenByEntry(albumDir, entry))) return;
   const FileInfo info = stat(path);
   if (!info.isFile) {
-    conn.execute(QStringLiteral("DELETE FROM media WHERE album=?1 AND name=?2"), {album, name});
+    stmts.del.reset();
+    stmts.del.bind(1, album).bind(2, name).execute();
     return;
   }
   DetachedFileMeta meta;
@@ -191,10 +219,14 @@ void put(db::Connection &conn, const QString &album, const QString &name, const 
   }
   const qint64 added = meta.a ? qint64(*meta.a) : meta.s.value_or(0);
   const qint64 shoot = meta.s ? *meta.s : (meta.a ? qint64(*meta.a) : 0);
-  conn.execute(QStringLiteral("INSERT INTO media(album,name,meta,favorite,added,shoot,seen,blur_preview,label) VALUES(?1,?2,?3,?4,?5,?6,coalesce(?7,0),?8,?9) "
-                              "ON CONFLICT(album,name) DO UPDATE SET meta=excluded.meta,favorite=excluded.favorite,added=excluded.added,shoot=excluded.shoot,seen=coalesce(?7,media.seen),blur_preview=excluded.blur_preview,label=excluded.label "
-                              "WHERE media.blur_preview IS NOT excluded.blur_preview OR media.meta<>excluded.meta OR media.favorite<>excluded.favorite OR media.added<>excluded.added OR media.shoot<>excluded.shoot OR media.label IS NOT excluded.label OR (?7 IS NOT NULL AND media.seen<>excluded.seen)"),
-               {album, name, meta.pack(), qint64(entry.favorite), added, shoot, seen ? db::Value(*seen) : db::Value(), optional(entry.blurPreview), optional(entry.vaultName)});
+  stmts.upsert.reset();
+  stmts.upsert.bind(1, album).bind(2, name).bind(3, meta.pack()).bind(4, qint64(entry.favorite)).bind(5, added).bind(6, shoot)
+      .bind(7, seen ? db::Value(*seen) : db::Value()).bind(8, optional(entry.blurPreview)).bind(9, optional(entry.vaultName)).execute();
+}
+
+void put(db::Connection &conn, const QString &album, const QString &name, const QString &path, const FileMetaEntry &entry, std::optional<qint64> seen) {
+  PutStatements stmts(conn);
+  putPrepared(stmts, album, name, path, entry, seen);
 }
 
 // Metadata is authoritative. A failed derived-index write is retried from disk before the next page or favorite-count
@@ -354,14 +386,20 @@ std::optional<QString> libraryRoot(const QString &album) {
   return std::nullopt;
 }
 
-void publish(const QString &album, const QString &name, const FileMetaEntry &entry) {
+void publishBatch(const QString &album, const QHash<QString, FileMetaEntry> &rows) {
+  if (rows.isEmpty()) return;
   const auto root = libraryRoot(album);
   if (!root) return;
   try {
     db::Connection conn = open(*root);
-    put(conn, albumId(*root, album), name, path::join(album, name), entry, std::nullopt);
+    db::Transaction tx(conn, db::Behavior::Immediate);
+    PutStatements stmts(conn);
+    const QString id = albumId(*root, album);
+    for (auto it = rows.cbegin(); it != rows.cend(); ++it)
+      putPrepared(stmts, id, it.key(), path::join(album, it.key()), it.value(), std::nullopt);
+    tx.commit();
   } catch (const Error &error) {
-    qWarning("Catalog update failed for %s: %s", qUtf8Printable(album), qUtf8Printable(error.message()));
+    qWarning("Catalog batch update failed for %s: %s", qUtf8Printable(album), qUtf8Printable(error.message()));
     if (vault::vaultRoot(album)) return;  // Encrypted roots keep their catalog in memory only.
     try {
       const QString id = albumId(*root, album);
@@ -374,14 +412,43 @@ void publish(const QString &album, const QString &name, const FileMetaEntry &ent
   }
 }
 
+void publish(const QString &album, const QString &name, const FileMetaEntry &entry) {
+  publishBatch(album, {{name, entry}});
+}
+
 void forget(const QString &album, const QStringList &names) {
+  if (names.isEmpty()) return;
   const auto root = libraryRoot(album);
   if (!root) return;
   db::Connection conn = open(*root);
   db::Transaction tx(conn);
   const QString id = albumId(*root, album);
-  for (const QString &name : names) conn.execute(QStringLiteral("DELETE FROM media WHERE album=?1 AND name=?2"), {id, name});
+  db::Statement del = conn.prepare(QStringLiteral("DELETE FROM media WHERE album=?1 AND name=?2"));
+  for (const QString &name : names) {
+    del.reset();
+    del.bind(1, id).bind(2, name).execute();
+  }
   tx.commit();
+}
+
+void rebaseAlbum(const QString &root, const QString &oldId, const QString &newId) {
+  if (oldId.isEmpty() || newId.isEmpty() || oldId == newId || nestedInVault(root)) return;
+  try {
+    db::Connection conn = open(root);
+    db::Transaction tx(conn, db::Behavior::Immediate);
+    const QString oldPrefix = oldId + QLatin1Char('/');
+    const QString newPrefix = newId + QLatin1Char('/');
+    const qint64 prefixLen = oldPrefix.size();
+    conn.execute(QStringLiteral("UPDATE media SET album=?2 WHERE album=?1"), {oldId, newId});
+    conn.execute(QStringLiteral("UPDATE media SET album=?2 || substr(album, ?3) WHERE substr(album, 1, ?4)=?1"),
+                 {oldPrefix, newPrefix, prefixLen + 1, prefixLen});
+    conn.execute(QStringLiteral("UPDATE scanned SET album=?2 WHERE album=?1"), {oldId, newId});
+    conn.execute(QStringLiteral("UPDATE scanned SET album=?2 || substr(album, ?3) WHERE substr(album, 1, ?4)=?1"),
+                 {oldPrefix, newPrefix, prefixLen + 1, prefixLen});
+    tx.commit();
+  } catch (const Error &error) {
+    qWarning("Catalog rebase failed %s -> %s: %s", qUtf8Printable(oldId), qUtf8Printable(newId), qUtf8Printable(error.message()));
+  }
 }
 
 namespace {
@@ -463,8 +530,12 @@ void applyDiff(const QString &root, const QString &album, const QString &id, con
     auto guard = metadata::lockMetadataForWrite({album});
     db::Connection conn = open(root);
     db::Transaction tx(conn, db::Behavior::Immediate);
-    for (const QString &name : diff.gone) conn.execute(QStringLiteral("DELETE FROM media WHERE album=?1 AND name=?2"), {id, name});
-    for (const QString &name : diff.updated) put(conn, id, name, path::join(album, name), reader ? reader->get(name).value_or(FileMetaEntry()) : FileMetaEntry(), std::nullopt);
+    PutStatements stmts(conn);
+    for (const QString &name : diff.gone) {
+      stmts.del.reset();
+      stmts.del.bind(1, id).bind(2, name).execute();
+    }
+    for (const QString &name : diff.updated) putPrepared(stmts, id, name, path::join(album, name), reader ? reader->get(name).value_or(FileMetaEntry()) : FileMetaEntry(), std::nullopt);
     conn.execute(QStringLiteral("INSERT INTO scanned(album,generation,signature) VALUES(?1,0,?2) ON CONFLICT(album) DO UPDATE SET signature=excluded.signature"), {id, signature});
     tx.commit();
   }
@@ -557,8 +628,9 @@ int scanAlbumIfNeeded(const QString &root, const QString &album, bool force, con
     }
   }
   metadata::prepareDatabase(album);
-  album_db::FileReader reader(path::join(album, QStringLiteral(".room237-metadata/album.sqlite")));
+  const album_db::Rows albumRows = album_db::readAllFiles(path::join(album, QStringLiteral(".room237-metadata/album.sqlite")));
   db::Connection conn = open(root);
+  PutStatements stmts(conn);
   const qint64 generation = qint64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
   int count = 0;
   QStringList batch;
@@ -566,7 +638,7 @@ int scanAlbumIfNeeded(const QString &root, const QString &album, bool force, con
     if (batch.isEmpty()) return;
     auto guard = metadata::lockMetadataForWrite({album});
     db::Transaction tx(conn, db::Behavior::Immediate);
-    for (const QString &name : batch) put(conn, id, name, path::join(album, name), reader.get(name).value_or(FileMetaEntry()), generation);
+    for (const QString &name : batch) putPrepared(stmts, id, name, path::join(album, name), albumRows.value(name), generation);
     tx.commit();
     batch.clear();
   };
@@ -897,15 +969,23 @@ QJsonArray nativeGeometry(const PageQuery &query) {
 }
 
 void releaseMemory(const QString &root) {
-  std::lock_guard lock(memoryMutex);
-  if (root.isEmpty()) {
-    memoryKeepers.clear();
-    return;
+  {
+    std::lock_guard lock(memoryMutex);
+    if (root.isEmpty()) {
+      memoryKeepers.clear();
+    } else {
+      const QString trimmed = path::trimmed(root);
+      const QString real = tryCanonical(trimmed).value_or(trimmed);
+      for (auto it = memoryKeepers.begin(); it != memoryKeepers.end();) {
+        if (it->first == trimmed || it->first == real || path::startsWith(it->first, trimmed) || path::startsWith(it->first, real))
+          it = memoryKeepers.erase(it);
+        else
+          ++it;
+      }
+    }
   }
-  for (auto it = memoryKeepers.begin(); it != memoryKeepers.end();) {
-    if (it->first == root || path::startsWith(it->first, root)) it = memoryKeepers.erase(it);
-    else ++it;
-  }
+  std::lock_guard slock(schemaInitMutex);
+  initializedSchemas.clear();
 }
 
 }  // namespace core::catalog

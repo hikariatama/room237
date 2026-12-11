@@ -5,8 +5,8 @@ Room237 is licensed under AGPL-3.0-only (LICENSE). The packages also contain:
 | Component | Version | License | Source |
 |---|---|---|---|
 | Qt (Core, Gui, Widgets, Network, Multimedia, MultimediaWidgets, Svg, Concurrent, DBus on Linux; platform, image and TLS plugins) | 6.11.3 | LGPL-3.0-only, dynamically linked and replaceable | https://download.qt.io/official_releases/qt/6.11/6.11.3/ |
-| FFmpeg libraries bundled with Qt Multimedia | 7.1 series | LGPL-2.1-or-later | https://ffmpeg.org/download.html |
-| FFmpeg command-line tool (`ffmpeg`) | 9.0.2; build details in `ffmpeg -version` | GPL build (GPL-3.0-or-later per its configuration) | https://ffmpeg.org/download.html; builds: https://ffmpeg.martin-riedl.de (macOS), https://github.com/BtbN/FFmpeg-Builds (Linux, Windows) |
+| FFmpeg shared libraries and command-line tool (`ffmpeg`, `libav*`, `libsw*`) | 7.1.5 | LGPL-2.1-or-later | https://ffmpeg.org/download.html |
+| dav1d (AV1/AVIF decoder linked into FFmpeg `libavcodec`) | 1.5.5 | BSD-2-Clause | https://code.videolan.org/videolan/dav1d |
 | llvm-mingw runtime (libc++, libunwind) on Windows | clang 22 | Apache-2.0 WITH LLVM-exception | https://github.com/mstorsjo/llvm-mingw |
 | Tabler Icons (embedded SVG paths) | 3.x | MIT | https://github.com/tabler/tabler-icons |
 | Phosphor Icons (two embedded SVG paths) | via react-icons | MIT | https://github.com/phosphor-icons/homepage |
@@ -27,6 +27,6 @@ H.264, HEVC and other codecs can be subject to patents in some countries. Room23
 
 Qt is dynamically linked. The LGPL-covered libraries may be replaced by compatible builds; no technical restriction on replacement is added by Room237. Source and license terms are available from the Qt source distribution above. macOS bundles use an ad-hoc signature only; changing a library requires reapplying an ad-hoc signature.
 
-The FFmpeg CLI and Qt Multimedia's FFmpeg libraries are separate builds. The CLI build flags and version must be taken from the shipped `ffmpeg -version` output in the verifier report; a GPL CLI does not change the stated license of Qt's separately shipped libav libraries. Decoder availability and patent permissions are separate questions.
+The FFmpeg CLI and Qt Multimedia share the same minimal LGPL-2.1-or-later FFmpeg 7.1.5 libraries (with dav1d for AV1/AVIF decoding). Exact build flags are recorded in `ffmpeg -version`. Decoder availability and patent permissions are separate questions.
 
 Staged Qt/FFmpeg copies use relative diagnostic source filenames in place of the vendor's absolute build-machine filenames. This is a length-preserving string map; the shipped `diagnostic-path-map.json` records offsets and before/after hashes. The map is applied before macOS ad-hoc signing. Library interfaces and loader paths are unchanged.

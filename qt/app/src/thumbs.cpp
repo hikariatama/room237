@@ -27,19 +27,31 @@ static QImage cover(const QImage &source, int size) {
   return out;
 }
 static QImage decodeThumbnailPlain(const QString &path, int size, int height) {
-  QImage image;
-  if (SecureMedia::isSealed(path)) {
-    QByteArray bytes = SecureMedia::read(path, 64 << 20);
-    QBuffer buffer(&bytes);
-    buffer.open(QIODevice::ReadOnly);
-    QImageReader reader(&buffer, "webp");
-    reader.setAutoTransform(false);
-    image = reader.read();
-  } else {
-    QImageReader reader(path);
-    reader.setAutoTransform(false);
-    image = reader.read();
+  QByteArray bytes;
+  {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    bytes = f.read(64 << 20);
   }
+  if (bytes.isEmpty()) return {};
+  if (bytes.size() >= 8 && memcmp(bytes.constData(), "R237ENC1", 8) == 0) {
+    bytes = SecureMedia::read(path, 64 << 20);
+    if (bytes.isEmpty()) return {};
+  }
+  QBuffer buffer(&bytes);
+  buffer.open(QIODevice::ReadOnly);
+  QImageReader reader(&buffer, "webp");
+  reader.setAutoTransform(false);
+  const QSize src = reader.size();
+  if (src.isValid() && src.width() > 0 && src.height() > 0 && reader.supportsOption(QImageIOHandler::ScaledSize)) {
+    if (height > 0 && size > 0) {
+      if (src.width() > size || src.height() > height) reader.setScaledSize(QSize(size, height));
+    } else if (size > 0) {
+      const qreal scale = qMax(qreal(size) / src.width(), qreal(size) / src.height());
+      if (scale < 1.0) reader.setScaledSize(QSize(qMax(size, qRound(src.width() * scale)), qMax(size, qRound(src.height() * scale))));
+    }
+  }
+  QImage image = reader.read();
   if (image.isNull()) return {};
   // Thumbnails can carry alpha (PNG, WebP, GIF); the tile background shows through the same as the original.
   if (image.hasAlphaChannel()) {

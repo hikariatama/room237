@@ -415,12 +415,19 @@ bool Directory::renameTo(const QString &name, const Directory &destination, cons
   return ok;
 }
 void Directory::claim(const QString &name, const Directory &staging, const QString &target, const FileInfo &expected,
-                       QFile *openedSource, const std::function<void()> &beforeRename) const {
+                       QFile *openedSource, const std::function<void()> &beforeRename, bool syncDirs) const {
   if (!expected.exists) fail(QStringLiteral("Cannot claim a missing entry"));
   if (beforeRename) beforeRename();
   QString error;
   if (!renameTo(name, staging, target, false, &error, openedSource)) fail(error);
-  sync(); staging.sync();
+  if (syncDirs) {
+    sync();
+#ifndef Q_OS_WIN
+    if (impl_->fd != staging.impl_->fd) staging.sync();
+#else
+    if (impl_->handle != staging.impl_->handle) staging.sync();
+#endif
+  }
   const FileInfo claimed = staging.info(target);
   if (!claimed.exists || claimed.dev != expected.dev || claimed.ino != expected.ino ||
       claimed.isFile != expected.isFile || claimed.isDir != expected.isDir || claimed.isSymlink != expected.isSymlink ||
@@ -661,6 +668,7 @@ void Directory::writeAtomic(const QString &name, const QByteArray &bytes,
   const QByteArray temp = QFile::encodeName(temporary);
   const int fd = ::openat(impl_->fd, temp.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (fd < 0) ioError(QStringLiteral("Create exclusive temporary"));
+  bool claimed = false;
   try {
     qint64 at = 0;
     while (at < bytes.size()) {
@@ -687,6 +695,7 @@ void Directory::writeAtomic(const QString &name, const QByteArray &bytes,
     // claimed entry is retained on mismatch; in particular the exception path must not unlink that replacement.
     const QString claimName = QStringLiteral(".room237-write-claim-") + QUuid::createUuid().toString(QUuid::Id128);
     Directory staging = privateChild(claimName);
+    claimed = true;
     claim(temporary, staging, QStringLiteral("entry"), expected);
     if (beforePrivatePublication) beforePrivatePublication(path::join(claimName, "entry"));
     QString error;
@@ -698,7 +707,16 @@ void Directory::writeAtomic(const QString &name, const QByteArray &bytes,
     }
     if (::fsync(impl_->fd) != 0) ioError(QStringLiteral("Sync publication directory"));
     removeEmpty(claimName, &staging);
-  } catch (...) { ::close(fd); throw; }
+  } catch (...) {
+    if (!claimed) {
+      struct stat opened{}, named{};
+      if (fstat(fd, &opened) == 0 && fstatat(impl_->fd, temp.constData(), &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+          S_ISREG(named.st_mode) && opened.st_dev == named.st_dev && opened.st_ino == named.st_ino)
+        ::unlinkat(impl_->fd, temp.constData(), 0);
+    }
+    ::close(fd);
+    throw;
+  }
   ::close(fd);
 #endif
 }

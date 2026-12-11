@@ -8,11 +8,11 @@ TARGET=${1:?target}; ROOT=${2:?root}
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 mkdir -p "$ROOT"; ROOT=$(cd "$ROOT" && pwd -P)
 case $TARGET in
-  macos-arm64)  groups="python-macos-arm64 qt-macos ffmpeg-macos-arm64 core-sources" ;;
-  macos-x86_64) groups="python-macos-x86_64 qt-macos ffmpeg-macos-x86_64 core-sources" ;;
+  macos-arm64)  groups="python-macos-arm64 qt-macos ffmpeg-sources core-sources" ;;
+  macos-x86_64) groups="python-macos-x86_64 qt-macos ffmpeg-sources core-sources" ;;
   fixtures)     groups="python-macos-arm64 ffmpeg-macos-arm64" ;;
-  linux)        groups="python-linux-x86_64 qt-linux linux-deps core-sources" ;;
-  windows)      groups="python-linux-x86_64 qt-linux qt-windows windows-deps core-sources" ;;
+  linux)        groups="python-linux-x86_64 qt-linux linux-deps ffmpeg-sources core-sources" ;;
+  windows)      groups="python-linux-x86_64 qt-linux qt-windows windows-deps ffmpeg-sources core-sources" ;;
   release)      groups="python-linux-x86_64" ;;
   *) echo "unknown target $TARGET" >&2; exit 2 ;;
 esac
@@ -26,16 +26,8 @@ esac || { echo "$TARGET cannot be bootstrapped on $host" >&2; exit 2; }
 if [[ $TARGET == linux || $TARGET == windows ]]; then
   export DEBIAN_FRONTEND=noninteractive
   mapfile -t packages < <(grep -v '^#' "$HERE/apt-packages.txt")
-  # The Ubuntu mirrors fail now and then from GitHub-hosted runners (apt-get exits with 100); retry before giving up.
-  apt_opts=(-q -o Acquire::Retries=5 -o Acquire::http::Timeout=60)
-  for attempt in 1 2 3; do
-    if apt-get "${apt_opts[@]}" update && apt-get "${apt_opts[@]}" install -y --no-install-recommends "${packages[@]}"; then
-      break
-    fi
-    (( attempt < 3 )) || { echo "apt-get failed $attempt times" >&2; exit 100; }
-    echo "apt-get failed (attempt $attempt), retrying in $((attempt * 30)) s" >&2
-    sleep $((attempt * 30))
-  done
+  apt-get update -q
+  apt-get install -y -q --no-install-recommends "${packages[@]}"
   dpkg-query -W -f '${Package}=${Version}\n' "${packages[@]}" > "$ROOT/apt-installed.txt"
 fi
 
@@ -44,12 +36,25 @@ python3 "$HERE/fetch_deps.py" --dest "$ROOT/deps" --cache "${ROOM237_DEPS_CACHE:
 "$ROOT/deps/python/bin/python3" -m venv "$ROOT/venv"
 "$ROOT/venv/bin/python" -m pip install -q --disable-pip-version-check --require-hashes --only-binary :all: -r "$HERE/requirements.txt"
 
+case $TARGET in
+  macos-arm64|macos-x86_64)
+    PATH="$ROOT/venv/bin:$PATH" bash "$HERE/build_ffmpeg.sh" "$TARGET" "$ROOT/deps/ffmpeg-sources" "$ROOT/deps/ffmpeg-minimal"
+    ;;
+  linux)
+    PATH="$ROOT/venv/bin:$PATH" bash "$HERE/build_ffmpeg.sh" linux-x86_64 "$ROOT/deps/ffmpeg-sources" "$ROOT/deps/ffmpeg-minimal"
+    ;;
+  windows)
+    PATH="$ROOT/venv/bin:$PATH" LLVM_MINGW="$ROOT/deps/llvm-mingw" bash "$HERE/build_ffmpeg.sh" windows-x86_64 "$ROOT/deps/ffmpeg-sources" "$ROOT/deps/ffmpeg-minimal" "$ROOT/deps/core-sources/zlib"
+    ;;
+esac
+
 {
   echo "export ROOM237_CI_ROOT='$ROOT' ROOM237_CI_TARGET='$TARGET'"
   echo "export PATH='$ROOT/venv/bin':\"\$PATH\" ROOM237_CORE_SOURCES='$ROOT/deps/core-sources'"
   case $TARGET in
-    macos-*) echo "export QT_ROOT='$ROOT/deps/qt-macos' QT_HOST='$ROOT/deps/qt-macos'" ;;
-    windows) echo "export QT_WIN='$ROOT/deps/qt-windows' QT_HOST='$ROOT/deps/qt-linux' LLVM_MINGW='$ROOT/deps/llvm-mingw' FFMPEG_WIN='$ROOT/deps/windows-deps/ffmpeg.exe'" ;;
+    macos-*) echo "export QT_ROOT='$ROOT/deps/qt-macos' QT_HOST='$ROOT/deps/qt-macos' FFMPEG_DIR='$ROOT/deps/ffmpeg-minimal'" ;;
+    linux)   echo "export FFMPEG_DIR='$ROOT/deps/ffmpeg-minimal'" ;;
+    windows) echo "export QT_WIN='$ROOT/deps/qt-windows' QT_HOST='$ROOT/deps/qt-linux' LLVM_MINGW='$ROOT/deps/llvm-mingw' FFMPEG_DIR='$ROOT/deps/ffmpeg-minimal' FFMPEG_WIN='$ROOT/deps/ffmpeg-minimal/bin/ffmpeg.exe'" ;;
   esac
 } > "$ROOT/env.sh"
 echo "bootstrap $TARGET: $ROOT/env.sh"

@@ -200,7 +200,7 @@ def main():
         out = work / label
         out.mkdir()
         sbom = out / 'sbom-core.json'
-        run(f'{label}-sbom', [sys.executable, src / 'qt/packaging/make_sbom.py', src / 'qt/packaging/ci/deps.lock.json', sbom, 'Qt=6.11.3=LGPL-3.0-only', 'FFmpeg-Qt=7.1=LGPL-2.1-or-later'])
+        run(f'{label}-sbom', [sys.executable, src / 'qt/packaging/make_sbom.py', src / 'qt/packaging/ci/deps.lock.json', sbom, 'Qt=6.11.3=LGPL-3.0-only', 'FFmpeg=7.1.5=LGPL-2.1-or-later', 'dav1d=1.5.5=BSD-2-Clause'])
         (out / 'trust-public-key.txt').write_text(trust + '\n')
         shutil.copy2(args.pubkey, out / 'qa-feed-public-key.txt')
         shutil.copy2(src / 'qt/packaging/THIRD_PARTY_NOTICES.md', out / 'THIRD_PARTY_NOTICES.md')

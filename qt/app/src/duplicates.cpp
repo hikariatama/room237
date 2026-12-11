@@ -67,6 +67,7 @@ void DuplicatePreview::retranslate() {
 void DuplicatePreview::finish() {
   hide();
   generation_++;
+  items_.clear();
   image_ = {};
   frost_ = {};
   emit closed();
@@ -217,6 +218,11 @@ static DuplicateGroup groupFromJson(const QJsonObject &o, const QString &directo
 }
 void DuplicatesView::clear() {
   generation_++;
+  directory_.clear();
+  const bool wasBusy = busy_;
+  busy_ = false;
+  loading_ = false;
+  pendingGroup_ = -1;
   groups_.clear();
   members_.clear();
   captions_.clear();
@@ -233,6 +239,7 @@ void DuplicatesView::clear() {
   verticalScrollBar()->setValue(0);
   footer_->hide();
   relayout();
+  if (wasBusy) emit mutationFinished();
 }
 void DuplicatesView::retranslate() {
   setAccessibleName(t("duplicates.title"));
@@ -259,7 +266,10 @@ void DuplicatesView::open(const QString &directory, std::function<void()> done) 
   viewport()->update();
   const int version = generation_;
   core_->call(QStringLiteral("find_duplicate_groups"), {{QStringLiteral("dir"), directory}, {QStringLiteral("offset"), 0}, {QStringLiteral("signature"), QJsonValue()}}, [this, version, done = std::move(done)](const QJsonValue &result, const QString &error) {
-    if (version != generation_) return;
+    if (version != generation_) {
+      if (done) done();
+      return;
+    }
     loading_ = false;
     if (!error.isEmpty()) {
       qWarning("duplicates: %s", qPrintable(error));
@@ -285,7 +295,10 @@ void DuplicatesView::refresh(int affected, std::function<void()> done) {
   loadingOffsets_.clear();
   loadingMembers_.clear();
   core_->call(QStringLiteral("find_duplicate_groups"), {{QStringLiteral("dir"), directory_}, {QStringLiteral("offset"), 0}, {QStringLiteral("signature"), QJsonValue()}}, [this, version, before, affected, affectedRoot, done = std::move(done)](const QJsonValue &result, const QString &error) {
-    if (version != generation_) return;
+    if (version != generation_) {
+      if (done) done();
+      return;
+    }
     if (!error.isEmpty()) {
       qWarning("duplicates: %s", qPrintable(error));
       emit failure(error);
@@ -1040,15 +1053,18 @@ void DuplicatesView::keepOnly(int g, const MediaItem &keep, std::function<void(Q
           emit failure(error);
         }
         if (directory != directory_) {
-          busy_ = false;
-          emit mutationFinished();
+          if (busy_) {
+            busy_ = false;
+            emit mutationFinished();
+          }
           if (done) done(keep.name);
           return;
         }
         refresh(g, [this, done, keep] {
+          const bool wasBusy = busy_;
           busy_ = false;
           layoutFooter();
-          emit mutationFinished();
+          if (wasBusy) emit mutationFinished();
           if (done) done(keep.name);
         });
       });
@@ -1083,15 +1099,18 @@ void DuplicatesView::deleteOne(int g, const MediaItem &item, std::function<void(
     const QString error = callError.isEmpty() ? result.toObject().value(QLatin1String("error")).toString() : callError;
     if (!error.isEmpty()) emit failure(error);
     if (directory != directory_) {
-      busy_ = false;
-      emit mutationFinished();
+      if (busy_) {
+        busy_ = false;
+        emit mutationFinished();
+      }
       if (done) done(error);
       return;
     }
     refresh(g, [this, done, error] {
+      const bool wasBusy = busy_;
       busy_ = false;
       layoutFooter();
-      emit mutationFinished();
+      if (wasBusy) emit mutationFinished();
       if (done) done(error);
     });
   });
@@ -1107,10 +1126,19 @@ void DuplicatesView::deleteAll(std::function<void(int)> done) {
       emit failure(error);
     }
     const int deleted = result.toInt();
+    if (directory != directory_) {
+      if (busy_) {
+        busy_ = false;
+        emit mutationFinished();
+      }
+      if (done) done(deleted);
+      return;
+    }
     open(directory, [this, done, deleted] {
+      const bool wasBusy = busy_;
       busy_ = false;
       layoutFooter();
-      emit mutationFinished();
+      if (wasBusy) emit mutationFinished();
       if (done) done(deleted);
     });
   });

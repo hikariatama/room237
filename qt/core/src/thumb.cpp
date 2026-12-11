@@ -11,7 +11,9 @@
 #include <QCryptographicHash>
 #include <QFile>
 #include <QSet>
+#include <algorithm>
 #include <condition_variable>
+#include <webp/decode.h>
 
 namespace core::thumb {
 
@@ -45,23 +47,101 @@ private:
   QString thumb_;
 };
 
-QStringList scaleFilter(quint32 maxDim) { return {QStringLiteral("-vf"), QStringLiteral("scale=min(iw\\,%1):min(ih\\,%1):force_original_aspect_ratio=decrease").arg(maxDim)}; }
-
-// This output shares the original decode with the regular preview.
-QStringList blurOutput(const QString &output) {
-  return {QStringLiteral("-map"), QStringLiteral("0:v:0"), QStringLiteral("-vf"), QStringLiteral("scale=16:16,format=yuv420p"), QStringLiteral("-frames:v"), QStringLiteral("1"), QStringLiteral("-an"), QStringLiteral("-c:v"), QStringLiteral("libwebp"), QStringLiteral("-q:v"), QStringLiteral("20"), QStringLiteral("-compression_level"), QStringLiteral("0"), QStringLiteral("-f"), QStringLiteral("webp"), decoderPath(output, true)};
+QStringList scaleRgbaFilter(quint32 maxDim) {
+  return {QStringLiteral("-vf"), QStringLiteral("scale=min(iw\\,%1):min(ih\\,%1):force_original_aspect_ratio=decrease,format=rgba").arg(maxDim)};
 }
 
-bool runFfmpeg(const QStringList &args, const AdvancedSettings &settings, const QString &what, const QString &input, const QString &output) {
-  ProcessResult result;
-  try {
-    result = runProcess(ffmpegPath(), args, int(settings.ffmpeg.timeoutSecs * 1000));
-  } catch (const Error &error) {
-    qWarning("%s timeout %s→%s: %s", qUtf8Printable(what), qUtf8Printable(input), qUtf8Printable(output), qUtf8Printable(error.message()));
-    throw;
+struct PamImage {
+  int width = 0;
+  int height = 0;
+  QByteArray rgba;
+};
+
+std::optional<PamImage> parsePamRgba(const QByteArray &bytes) {
+  if (!bytes.startsWith("P7\n")) return std::nullopt;
+  int pos = 3;
+  int width = 0, height = 0, depth = 0, maxval = 0;
+  bool ended = false;
+  while (pos < bytes.size()) {
+    const int nl = bytes.indexOf('\n', pos);
+    if (nl < 0) return std::nullopt;
+    const QByteArray line = bytes.mid(pos, nl - pos).trimmed();
+    pos = nl + 1;
+    if (line == "ENDHDR") {
+      ended = true;
+      break;
+    }
+    if (line.isEmpty() || line.startsWith('#')) continue;
+    const int sp = line.indexOf(' ');
+    if (sp <= 0) continue;
+    const QByteArray key = line.left(sp);
+    const QByteArray val = line.mid(sp + 1).trimmed();
+    if (key == "WIDTH") width = val.toInt();
+    else if (key == "HEIGHT") height = val.toInt();
+    else if (key == "DEPTH") depth = val.toInt();
+    else if (key == "MAXVAL") maxval = val.toInt();
   }
-  if (!result.success) qWarning("%s failed %s→%s", qUtf8Printable(what), qUtf8Printable(input), qUtf8Printable(output));
-  return result.success;
+  if (!ended || width <= 0 || height <= 0 || depth != 4 || maxval != 255) return std::nullopt;
+  const qsizetype need = qsizetype(width) * qsizetype(height) * 4;
+  if (need <= 0 || bytes.size() - pos < need) return std::nullopt;
+  return PamImage{width, height, bytes.mid(pos, need)};
+}
+
+// Fast area-averaged 16x16 RGB downsample for the blur placeholder (no external subprocess or Qt GUI dependency).
+QByteArray downsampleRgb16(const uint8_t *rgba, int width, int height) {
+  QByteArray out(16 * 16 * 3, Qt::Uninitialized);
+  auto *dst = reinterpret_cast<uint8_t *>(out.data());
+  for (int dy = 0; dy < 16; ++dy) {
+    const int y0 = (dy * height) / 16;
+    const int y1 = std::max(y0 + 1, ((dy + 1) * height) / 16);
+    for (int dx = 0; dx < 16; ++dx) {
+      const int x0 = (dx * width) / 16;
+      const int x1 = std::max(x0 + 1, ((dx + 1) * width) / 16);
+      quint64 r = 0, g = 0, b = 0, count = 0;
+      for (int y = y0; y < y1; ++y) {
+        const uint8_t *row = rgba + (qsizetype(y) * width + x0) * 4;
+        for (int x = x0; x < x1; ++x, row += 4) {
+          r += row[0];
+          g += row[1];
+          b += row[2];
+          ++count;
+        }
+      }
+      const int idx = (dy * 16 + dx) * 3;
+      dst[idx] = uint8_t(r / count);
+      dst[idx + 1] = uint8_t(g / count);
+      dst[idx + 2] = uint8_t(b / count);
+    }
+  }
+  return out;
+}
+
+std::optional<native_image::Thumbnail> encodeThumbFromRgba(const QByteArray &rgba, int width, int height, const AdvancedSettings &settings) {
+  const auto *src = reinterpret_cast<const uint8_t *>(rgba.constData());
+  const qsizetype pixels = qsizetype(width) * qsizetype(height);
+  bool hasAlpha = false;
+  for (qsizetype i = 0; i < pixels; ++i) {
+    if (src[i * 4 + 3] < 255) {
+      hasAlpha = true;
+      break;
+    }
+  }
+  std::optional<QByteArray> main;
+  if (hasAlpha) {
+    main = native_image::encodeWebp(rgba, width, height, true, float(settings.thumbnails.imageWebpQuality), int(settings.thumbnails.imageWebpCompressionLevel));
+  } else {
+    QByteArray rgb(pixels * 3, Qt::Uninitialized);
+    auto *dst = reinterpret_cast<uint8_t *>(rgb.data());
+    for (qsizetype i = 0; i < pixels; ++i) {
+      dst[i * 3] = src[i * 4];
+      dst[i * 3 + 1] = src[i * 4 + 1];
+      dst[i * 3 + 2] = src[i * 4 + 2];
+    }
+    main = native_image::encodeWebp(rgb, width, height, false, float(settings.thumbnails.imageWebpQuality), int(settings.thumbnails.imageWebpCompressionLevel));
+  }
+  auto blur = native_image::encodeWebp(downsampleRgb16(src, width, height), 16, 16, false, 20.0f, 0);
+  if (!main || !blur) return std::nullopt;
+  return native_image::Thumbnail{*main, *blur};
 }
 
 QStringList tuning(bool isVideo, const AdvancedSettings &settings) {
@@ -70,59 +150,89 @@ QStringList tuning(bool isVideo, const AdvancedSettings &settings) {
   return args;
 }
 
-bool generateImageThumbnail(const QString &input, const QString &output, const QString &blurOutputPath, const AdvancedSettings &settings) {
+std::optional<native_image::Thumbnail> generateImageThumbnail(const QString &input, const AdvancedSettings &settings) {
   DecodePermit permit;
   QStringList args = tuning(false, settings);
-  args << QStringLiteral("-i") << decoderPath(input) << QStringLiteral("-y") << QStringLiteral("-frames:v") << QStringLiteral("1") << scaleFilter(settings.thumbnails.maxDim) << QStringLiteral("-c:v") << QStringLiteral("libwebp") << QStringLiteral("-q:v")
-       << QString::number(settings.thumbnails.imageWebpQuality) << QStringLiteral("-compression_level") << QString::number(settings.thumbnails.imageWebpCompressionLevel)
-       << QStringLiteral("-f") << QStringLiteral("webp") << decoderPath(output, true) << blurOutput(blurOutputPath);
-  return runFfmpeg(args, settings, QStringLiteral("thumb image"), input, output);
+  args << QStringLiteral("-i") << decoderPath(input) << QStringLiteral("-frames:v") << QStringLiteral("1") << scaleRgbaFilter(settings.thumbnails.maxDim)
+       << QStringLiteral("-an") << QStringLiteral("-c:v") << QStringLiteral("pam") << QStringLiteral("-f") << QStringLiteral("image2pipe") << QStringLiteral("pipe:1");
+  ProcessResult result;
+  try {
+    result = runProcess(ffmpegPath(), args, int(settings.ffmpeg.timeoutSecs * 1000));
+  } catch (const Error &error) {
+    qWarning("thumb image timeout %s: %s", qUtf8Printable(input), qUtf8Printable(error.message()));
+    throw;
+  }
+  if (!result.success) {
+    qWarning("thumb image failed %s", qUtf8Printable(input));
+    return std::nullopt;
+  }
+  const auto pam = parsePamRgba(result.stdoutBytes);
+  if (!pam) return std::nullopt;
+  return encodeThumbFromRgba(pam->rgba, pam->width, pam->height, settings);
 }
 
-bool generateVideoThumbnailAt(const QString &input, const QString &output, const QString &blurOutputPath, const AdvancedSettings &settings, float seek) {
+std::optional<native_image::Thumbnail> generateVideoThumbnailAt(const QString &input, const AdvancedSettings &settings, float seek) {
   DecodePermit permit;
   QStringList args = tuning(true, settings);
-  args << QStringLiteral("-ss") << QString::asprintf("%.3f", double(seek)) << QStringLiteral("-i") << decoderPath(input) << QStringLiteral("-y") << QStringLiteral("-frames:v") << QStringLiteral("1") << scaleFilter(settings.thumbnails.maxDim)
-       << QStringLiteral("-f") << QStringLiteral("webp") << decoderPath(output, true) << blurOutput(blurOutputPath);
-  const bool ok = runFfmpeg(args, settings, QStringLiteral("thumb video"), input, output);
-  return ok && stat(output).size > 0;
+  args << QStringLiteral("-ss") << QString::asprintf("%.3f", double(seek)) << QStringLiteral("-i") << decoderPath(input) << QStringLiteral("-frames:v") << QStringLiteral("1")
+       << scaleRgbaFilter(settings.thumbnails.maxDim) << QStringLiteral("-an") << QStringLiteral("-c:v") << QStringLiteral("pam") << QStringLiteral("-f") << QStringLiteral("image2pipe") << QStringLiteral("pipe:1");
+  ProcessResult result;
+  try {
+    result = runProcess(ffmpegPath(), args, int(settings.ffmpeg.timeoutSecs * 1000));
+  } catch (const Error &error) {
+    qWarning("thumb video timeout %s: %s", qUtf8Printable(input), qUtf8Printable(error.message()));
+    throw;
+  }
+  if (!result.success) {
+    qWarning("thumb video failed %s", qUtf8Printable(input));
+    return std::nullopt;
+  }
+  const auto pam = parsePamRgba(result.stdoutBytes);
+  if (!pam) return std::nullopt;
+  return encodeThumbFromRgba(pam->rgba, pam->width, pam->height, settings);
 }
 
-bool generateVideoThumbnail(const QString &input, const QString &output, const QString &blurOutputPath, const AdvancedSettings &settings) {
+std::optional<native_image::Thumbnail> generateVideoThumbnail(const QString &input, const AdvancedSettings &settings) {
   const float seek = std::max(settings.thumbnails.videoSeekSeconds, 0.0f);
-  if (generateVideoThumbnailAt(input, output, blurOutputPath, settings, seek)) return true;
+  if (auto preview = generateVideoThumbnailAt(input, settings, seek)) return preview;
   // A valid clip can end before the configured seek position. Retry only once, and never restart a timed-out
   // process (a timeout throws).
-  if (seek > 0.0f) return generateVideoThumbnailAt(input, output, blurOutputPath, settings, 0.0f);
-  return false;
+  if (seek > 0.0f) return generateVideoThumbnailAt(input, settings, 0.0f);
+  return std::nullopt;
 }
 
-QString readBlurPreview(const QString &path) {
-  const QByteArray bytes = readAll(path, 4097);
+QString blurFromBytes(const QByteArray &bytes) {
   if (bytes.size() > 4096) fail(QStringLiteral("Blur preview exceeds 4 KiB"));
-  QByteArray rgba;
   int width = 0, height = 0;
-  if (!native_image::decodeWebp(bytes, rgba, width, height)) fail(QStringLiteral("Invalid WebP blur preview"));
-  if (width != 16 || height != 16) fail(QStringLiteral("Blur preview must be 16 by 16 pixels"));
+  if (!WebPGetInfo(reinterpret_cast<const uint8_t *>(bytes.constData()), size_t(bytes.size()), &width, &height) || width != 16 || height != 16)
+    fail(QStringLiteral("Blur preview must be 16 by 16 pixels"));
   return QString::fromLatin1(bytes.toBase64());
 }
 
 // Upgrade existing libraries from their small cached preview, without reading or decoding the original again.
 QString backfillBlurPreview(const QString &thumb, const AdvancedSettings &settings) {
-  if (const auto bytes = native_image::blurFromImage(readAll(thumb, 64 << 20))) {
-    QByteArray rgba;
+  const QByteArray raw = readAll(thumb, 64 << 20);
+  if (const auto bytes = native_image::blurFromImage(raw)) {
     int width = 0, height = 0;
-    if (bytes->size() <= 4096 && native_image::decodeWebp(*bytes, rgba, width, height) && width == 16 && height == 16)
+    if (bytes->size() <= 4096 && WebPGetInfo(reinterpret_cast<const uint8_t *>(bytes->constData()), size_t(bytes->size()), &width, &height) && width == 16 && height == 16)
       return QString::fromLatin1(bytes->toBase64());
   }
-  const QString dir = path::parent(thumb);
-  if (dir.isEmpty()) fail(QStringLiteral("Missing preview directory"));
-  TempFile temporary(dir, kTempPrefix, QStringLiteral(".webp"));
+  QByteArray rgba;
+  int w = 0, h = 0;
+  if (native_image::decodeWebp(raw, rgba, w, h) && w > 0 && h > 0) {
+    if (const auto bytes = native_image::encodeWebp(downsampleRgb16(reinterpret_cast<const uint8_t *>(rgba.constData()), w, h), 16, 16, false, 20.0f, 0))
+      return blurFromBytes(*bytes);
+  }
   DecodePermit permit;
   QStringList args = tuning(false, settings);
-  args << QStringLiteral("-y") << QStringLiteral("-i") << decoderPath(thumb) << blurOutput(temporary.path());
-  if (!runProcess(ffmpegPath(), args, int(settings.ffmpeg.timeoutSecs * 1000)).success) fail(QStringLiteral("Blur preview generation failed"));
-  return readBlurPreview(temporary.path());
+  args << QStringLiteral("-i") << decoderPath(thumb) << QStringLiteral("-frames:v") << QStringLiteral("1") << QStringLiteral("-vf") << QStringLiteral("scale=16:16,format=rgba")
+       << QStringLiteral("-an") << QStringLiteral("-c:v") << QStringLiteral("pam") << QStringLiteral("-f") << QStringLiteral("image2pipe") << QStringLiteral("pipe:1");
+  const ProcessResult result = runProcess(ffmpegPath(), args, int(settings.ffmpeg.timeoutSecs * 1000));
+  const auto pam = result.success ? parsePamRgba(result.stdoutBytes) : std::nullopt;
+  if (!pam) fail(QStringLiteral("Blur preview generation failed"));
+  const auto bytes = native_image::encodeWebp(downsampleRgb16(reinterpret_cast<const uint8_t *>(pam->rgba.constData()), pam->width, pam->height), 16, 16, false, 20.0f, 0);
+  if (!bytes) fail(QStringLiteral("Blur preview generation failed"));
+  return blurFromBytes(*bytes);
 }
 
 }  // namespace
@@ -142,7 +252,7 @@ std::optional<QString> contentRevision(const QString &path) {
 
 namespace {
 // Keep sequential source reads bounded even when many workers are configured.
-Budget &sourceReaders = *new Budget(4);  // Never destroyed; workers may wait.
+Budget &sourceReaders = *new Budget(int(defaultParallelism(4, 16)));  // Never destroyed; workers may wait.
 }  // namespace
 QString sourceHash(const QString &path) {
   // An encrypted file names its plaintext digest; reading the ciphertext again would only repeat that work.
@@ -151,8 +261,13 @@ QString sourceHash(const QString &path) {
   QFile file(path);
   if (!openFile(file, path, QIODevice::ReadOnly)) fail(file.errorString());
   QCryptographicHash hasher(QCryptographicHash::Sha256);
-  QByteArray buffer;
-  while (!(buffer = file.read(64 * 1024)).isEmpty()) hasher.addData(buffer);
+  QByteArray buffer(256 * 1024, Qt::Uninitialized);
+  for (;;) {
+    const qint64 n = file.read(buffer.data(), buffer.size());
+    if (n < 0) fail(file.errorString());
+    if (n == 0) break;
+    hasher.addData(QByteArrayView(buffer.constData(), n));
+  }
   if (file.error() != QFileDevice::NoError) fail(file.errorString());
   return toHex(hasher.result());
 }
@@ -265,25 +380,28 @@ std::pair<QByteArray, QByteArray> generateSealedSources(const vault::Keys &keys,
     const QByteArray plain = vault::decryptAll(keys, path, qint64(1) << 30);
     if (auto preview = native_image::thumbnailFromData(plain, settings.thumbnails.maxDim, float(settings.thumbnails.imageWebpQuality), int(settings.thumbnails.imageWebpCompressionLevel))) return {preview->main, preview->blur};
   }
-  // Video, or an image format ImageIO and Qt cannot decode: FFmpeg reads the plaintext from a pipe.
-  vault::DecryptingDevice input(std::make_shared<vault::Keys>(keys), path);
-  if (!input.open(QIODevice::ReadOnly)) fail(input.errorString());
-  QStringList args = tuning(constants::isVideoExtension(ext), settings);
-  if (constants::isVideoExtension(ext)) args << QStringLiteral("-ss") << QString::asprintf("%.3f", double(std::max(settings.thumbnails.videoSeekSeconds, 0.0f)));
-  args << QStringLiteral("-i") << QStringLiteral("pipe:0") << QStringLiteral("-y") << QStringLiteral("-frames:v") << QStringLiteral("1") << scaleFilter(settings.thumbnails.maxDim) << QStringLiteral("-c:v") << QStringLiteral("libwebp") << QStringLiteral("-q:v")
-       << QString::number(settings.thumbnails.imageWebpQuality) << QStringLiteral("-compression_level") << QString::number(settings.thumbnails.imageWebpCompressionLevel) << QStringLiteral("-f") << QStringLiteral("webp") << QStringLiteral("pipe:1");
-  const ProcessResult result = runWithInput(ffmpegPath(), args, input, int(settings.ffmpeg.timeoutSecs * 1000) * 4);
-  if (!result.success || result.stdoutBytes.isEmpty()) fail(QStringLiteral("Thumbnail generation failed: %1").arg(path));
-  const auto blur = native_image::blurFromImage(result.stdoutBytes);
-  if (!blur) fail(QStringLiteral("Blur preview generation failed"));
-  return {result.stdoutBytes, *blur};
-}
-QString blurFromBytes(const QByteArray &bytes) {
-  if (bytes.size() > 4096) fail(QStringLiteral("Blur preview exceeds 4 KiB"));
-  QByteArray rgba;
-  int width = 0, height = 0;
-  if (!native_image::decodeWebp(bytes, rgba, width, height) || width != 16 || height != 16) fail(QStringLiteral("Blur preview must be 16 by 16 pixels"));
-  return QString::fromLatin1(bytes.toBase64());
+  // Video, or an image format ImageIO and Qt cannot decode: FFmpeg reads the plaintext from a pipe and outputs raw PAM.
+  const bool isVideo = constants::isVideoExtension(ext);
+  auto runPipe = [&](float seek) -> ProcessResult {
+    vault::DecryptingDevice input(std::make_shared<vault::Keys>(keys), path);
+    if (!input.open(QIODevice::ReadOnly)) fail(input.errorString());
+    QStringList args = tuning(isVideo, settings);
+    if (isVideo && seek > 0.0f) args << QStringLiteral("-ss") << QString::asprintf("%.3f", double(seek));
+    args << QStringLiteral("-i") << QStringLiteral("pipe:0") << QStringLiteral("-frames:v") << QStringLiteral("1") << scaleRgbaFilter(settings.thumbnails.maxDim)
+         << QStringLiteral("-an") << QStringLiteral("-c:v") << QStringLiteral("pam") << QStringLiteral("-f") << QStringLiteral("image2pipe") << QStringLiteral("pipe:1");
+    return runWithInput(ffmpegPath(), args, input, int(settings.ffmpeg.timeoutSecs * 1000) * 4);
+  };
+  const float seek = isVideo ? std::max(settings.thumbnails.videoSeekSeconds, 0.0f) : 0.0f;
+  ProcessResult result = runPipe(seek);
+  auto pam = result.success ? parsePamRgba(result.stdoutBytes) : std::nullopt;
+  if (!pam && isVideo && seek > 0.0f) {
+    result = runPipe(0.0f);
+    pam = result.success ? parsePamRgba(result.stdoutBytes) : std::nullopt;
+  }
+  if (!pam) fail(QStringLiteral("Thumbnail generation failed: %1").arg(path));
+  const auto encoded = encodeThumbFromRgba(pam->rgba, pam->width, pam->height, settings);
+  if (!encoded) fail(QStringLiteral("Thumbnail generation failed: %1").arg(path));
+  return {encoded->main, encoded->blur};
 }
 }  // namespace
 
@@ -337,7 +455,7 @@ QString ensureThumbWithSettings(const QString &path, const QString &thumbDir, co
     const auto [main, small] = generateSealedSources(*keys, path, settings);
     if (contentRevision(path) != hashRevision) fail(QStringLiteral("Media changed during thumbnail generation"));
     const QString blur = blurFromBytes(small);
-    vault::encryptBytes(*keys, main, thumb, vault::FileMeta{path::fileName(thumb)}, true);
+    vault::encryptBytes(*keys, main, thumb, vault::FileMeta{path::fileName(thumb)}, true, false);
     metadata::writeThumbState(path, version, *source, hash, hashRevision, blur);
     return thumb;
   }
@@ -358,14 +476,14 @@ QString ensureThumbWithSettings(const QString &path, const QString &thumbDir, co
       return thumb;
     }
   }
-  TempFile temporary(thumbDir, kTempPrefix, QStringLiteral(".webp"));
-  TempFile blurTemp(thumbDir, kTempPrefix, QStringLiteral(".webp"));
-  bool generated = false;
-  if (constants::isImageExtension(ext)) generated = generateImageThumbnail(path, temporary.path(), blurTemp.path(), settings);
-  else if (constants::isVideoExtension(ext)) generated = generateVideoThumbnail(path, temporary.path(), blurTemp.path(), settings);
-  if (!generated || temporary.size() == 0) fail(QStringLiteral("Thumbnail generation failed: %1").arg(path));
+  std::optional<native_image::Thumbnail> preview;
+  if (constants::isImageExtension(ext)) preview = generateImageThumbnail(path, settings);
+  else if (constants::isVideoExtension(ext)) preview = generateVideoThumbnail(path, settings);
+  if (!preview || preview->main.isEmpty()) fail(QStringLiteral("Thumbnail generation failed: %1").arg(path));
   if (contentRevision(path) != hashRevision) fail(QStringLiteral("Media changed during thumbnail generation"));
-  const QString blur = readBlurPreview(blurTemp.path());
+  const QString blur = blurFromBytes(preview->blur);
+  TempFile temporary(thumbDir, kTempPrefix, QStringLiteral(".webp"));
+  temporary.write(preview->main);
   temporary.persist(thumb);
   metadata::writeThumbState(path, version, *source, hash, hashRevision, blur);
   return thumb;

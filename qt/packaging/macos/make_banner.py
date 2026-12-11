@@ -89,10 +89,13 @@ def main():
     worst = min(v for values in contrast.values() for v in values.values())
     if worst < 3.0:
         raise SystemExit(f'label contrast {worst:.2f}:1 is below 3:1 for Finder\'s black or white labels')
-    one, two = args.out_base + '-1x.png', args.out_base + '-2x.png'
-    images[1].save(one, dpi=(72, 72))
-    images[2].save(two, dpi=(144, 144))
-    subprocess.run(['tiffutil', '-cathidpicheck', one, two, '-out', args.out_base + '.tiff'], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    from PIL import TiffImagePlugin
+    out = args.out_base + '.tiff'
+    with TiffImagePlugin.AppendingTiffWriter(out, new=True) as writer:
+        for index, (scale, dpi) in enumerate(((1, 72), (2, 144))):
+            if index:
+                writer.newFrame()
+            images[scale].save(writer, format='TIFF', compression='jpeg', quality=82, dpi=(dpi, dpi))
 
 
 if __name__ == '__main__':

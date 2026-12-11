@@ -1,11 +1,26 @@
 #include "i18n.h"
 #include <QHash>
+#include <cstring>
+namespace {
+struct I18nEntry {
+  const char *key;
+  const char *value;
+};
+#pragma push_macro("QStringLiteral")
+#undef QStringLiteral
+#define QStringLiteral(x) x
+static constexpr I18nEntry kI18nEntries[] = {
+#include "generated/i18n_table.inc"
+};
+#pragma pop_macro("QStringLiteral")
+}  // namespace
 static QString gLanguage = QStringLiteral("en");
 static const QHash<QByteArray, QString> &table() {
   static const QHash<QByteArray, QString> strings = [] {
-    QHash<QByteArray, QString> out{
-#include "generated/i18n_table.inc"
-    };
+    QHash<QByteArray, QString> out;
+    out.reserve(int(sizeof(kI18nEntries) / sizeof(kI18nEntries[0])));
+    for (const I18nEntry &e : kI18nEntries)
+      out.insert(QByteArray::fromRawData(e.key, qsizetype(std::strlen(e.key))), QString::fromUtf8(e.value));
     return out;
   }();
   return strings;

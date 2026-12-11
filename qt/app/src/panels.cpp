@@ -539,8 +539,9 @@ AdvancedDialog::AdvancedDialog(QWidget *host, CoreClient *core, SettingsCallback
       if (!error.isEmpty()) return notify_(1, error);
       notify_(0, t("advanced.resetDefaults"));
       applied_(value.toObject());
-      settings_ = value.toObject();
+      settings_ = original_ = value.toObject();
       showSection(active_);
+      refreshState();
     });
   });
   connect(this, &Popover::closed, this, &QObject::deleteLater);
@@ -588,7 +589,8 @@ QWidget *AdvancedDialog::row(const QString &text, const QString &helper, QWidget
   h->addWidget(control, 0, Qt::AlignVCenter);
   // The scroll area sizes the page from minimum heights, which do not follow wrapped text by themselves.
   const int controlWidth = control->maximumWidth() < QWIDGETSIZE_MAX ? control->maximumWidth() : control->sizeHint().width();
-  const int textWidth = 736 - 2 - 224 - 1 - 40 - 24 - controlWidth;
+  const int panelWidth = panelRect().width() > 0 ? panelRect().width() : 736;
+  const int textWidth = qMax(140, panelWidth - 2 - 224 - 1 - 40 - 24 - controlWidth);
   holder->setFixedHeight(12 + qMax(20 + 2 + hint->heightForWidth(textWidth), control->sizeHint().height()) + 12);
   return holder;
 }

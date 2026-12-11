@@ -40,9 +40,9 @@ struct FfmpegSettings {
   int resolvedThreads() const { return threads.resolved(); }
 };
 struct PreloadSettings {
-  quint32 thumbWorkers = 4, metaWorkers = 4, hashWorkers = 8;
-  quint32 encryptWorkers = 4;  // Files encrypted or decrypted at once by security hardening.
-  quint64 progressEmitMs = 100, thumbHashQueueDelayMs = 10;
+  quint32 thumbWorkers = 8, metaWorkers = 8, hashWorkers = 8;
+  quint32 encryptWorkers = 8;  // Files encrypted or decrypted at once by security hardening.
+  quint64 progressEmitMs = 100, thumbHashQueueDelayMs = 0;
   bool thumbHashOnlyAfterIdle = true;  // No effect; kept so that older settings files round-trip.
   bool thumbHashRetryOnThumbChange = true;
 };

@@ -30,6 +30,7 @@ inline constexpr QChar kSeparator = QLatin1Char('/');
 
 namespace path {
 bool isSeparator(QChar c);
+QString trimmed(const QString &path);
 QString join(const QString &base, const QString &name);
 QString parent(const QString &path);  // Empty when there is none.
 QString fileName(const QString &path);
@@ -110,7 +111,7 @@ public:
   // Caller durably journals the intent first. A substituted entry is moved, inspected, and preserved on mismatch.
   // POSIX cannot rename/unlink by expected inode; private staging separates claim from later effects.
   void claim(const QString &name, const Directory &staging, const QString &target, const FileInfo &expected,
-             QFile *openedSource = nullptr, const std::function<void()> &beforeRename = {}) const;
+             QFile *openedSource = nullptr, const std::function<void()> &beforeRename = {}, bool syncDirs = true) const;
   void writeAtomic(const QString &name, const QByteArray &bytes,
                    const std::function<void(const QString &)> &beforePublication = {},
                    const std::function<void(const QString &)> &beforePrivatePublication = {}) const;

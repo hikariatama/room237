@@ -10,12 +10,27 @@
 #include <QStyleFactory>
 #include <QSvgRenderer>
 #include <QWidget>
+#include <cstring>
 #include <iterator>
+namespace {
+struct IconEntry {
+  const char *name;
+  const char *svg;
+};
+#pragma push_macro("QByteArrayLiteral")
+#undef QByteArrayLiteral
+#define QByteArrayLiteral(x) x
+static constexpr IconEntry kIconEntries[] = {
+#include "generated/icons_data.inc"
+};
+#pragma pop_macro("QByteArrayLiteral")
+}  // namespace
 static const QHash<QByteArray, QByteArray> &iconSources() {
   static const QHash<QByteArray, QByteArray> table = [] {
-    QHash<QByteArray, QByteArray> out{
-#include "generated/icons_data.inc"
-    };
+    QHash<QByteArray, QByteArray> out;
+    out.reserve(int(sizeof(kIconEntries) / sizeof(kIconEntries[0])) + 8);
+    for (const IconEntry &e : kIconEntries)
+      out.insert(QByteArray::fromRawData(e.name, qsizetype(std::strlen(e.name))), QByteArray::fromRawData(e.svg, qsizetype(std::strlen(e.svg))));
     const auto custom = [&out](const char *name, const char *body) {
       out.insert(name, QByteArray("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"@C\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">") + body + "</svg>");
     };

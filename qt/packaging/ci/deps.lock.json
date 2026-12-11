@@ -3,7 +3,9 @@
  "versions": {
   "qt": "6.11.3",
   "python": "3.13.18",
-  "ffmpeg": "9.0.2",
+  "ffmpeg": "7.1.5",
+  "dav1d": "1.5.5",
+  "ffmpeg-fixtures": "9.0.2",
   "llvm-mingw": "20260616",
   "appimagetool": "1.9.1",
   "appimage-runtime": "20251108",
@@ -192,22 +194,24 @@
    "into": "ffmpeg/ffmpeg-macos-arm64"
   },
   {
-   "name": "ffmpeg-macos-x86_64",
-   "group": "ffmpeg-macos-x86_64",
-   "url": "https://ffmpeg.martin-riedl.de/download/macos/amd64/1789931006_9.0.2/ffmpeg.zip",
-   "size": 33816391,
-   "sha256": "7c6b4125b191cbf773832dc51f424cf2b6bb7da43007d1e066f95909e47cacd4",
-   "install": "member:ffmpeg",
-   "into": "ffmpeg/ffmpeg-macos-x86_64"
+   "name": "ffmpeg-source",
+   "group": "ffmpeg-sources",
+   "url": "https://ffmpeg.org/releases/ffmpeg-7.1.5.tar.xz",
+   "size": 11050340,
+   "sha256": "de668509caf9e35e3cd162473441fdb29538c6d96ed080292b3cf9e6fc5d558f",
+   "install": "tree",
+   "strip": 1,
+   "into": "ffmpeg-sources/ffmpeg"
   },
   {
-   "name": "ffmpeg-linux-x86_64",
-   "group": "linux-deps",
-   "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n9.0.2-39-g7adfbe40dc-linux64-gpl-9.0.tar.xz",
-   "size": 153175100,
-   "sha256": "73e29a56974ae5a651133a04584c7483b21afe941e17dc91d79814a758b608d3",
-   "install": "member:ffmpeg-n9.0.2-39-g7adfbe40dc-linux64-gpl-9.0/bin/ffmpeg",
-   "into": "linux-deps/ffmpeg-linux-x86_64"
+   "name": "dav1d-source",
+   "group": "ffmpeg-sources",
+   "url": "https://downloads.videolan.org/pub/videolan/dav1d/1.5.5/dav1d-1.5.5.tar.xz",
+   "size": 1051484,
+   "sha256": "ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e",
+   "install": "tree",
+   "strip": 1,
+   "into": "ffmpeg-sources/dav1d"
   },
   {
    "name": "appimagetool-x86_64",
@@ -226,15 +230,6 @@
    "sha256": "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d",
    "install": "file",
    "into": "linux-deps/runtime-x86_64"
-  },
-  {
-   "name": "ffmpeg-windows-x86_64",
-   "group": "windows-deps",
-   "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n9.0.2-39-g7adfbe40dc-win64-gpl-9.0.zip",
-   "size": 195110184,
-   "sha256": "693f3e224bc184b40524a62ca47526cfebaf2504414021b92fe75f677ad868b9",
-   "install": "member:ffmpeg-n9.0.2-39-g7adfbe40dc-win64-gpl-9.0/bin/ffmpeg.exe",
-   "into": "windows-deps/ffmpeg.exe"
   },
   {
    "name": "llvm-mingw-linux-x86_64",

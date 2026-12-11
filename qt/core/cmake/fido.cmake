@@ -18,20 +18,30 @@ set(_lock "${CMAKE_CURRENT_LIST_DIR}/../../packaging/ci/deps.lock.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_lock}" "${CMAKE_CURRENT_LIST_FILE}")
 file(SHA256 "${_lock}" _lock_hash)
 file(SHA256 "${CMAKE_CURRENT_LIST_FILE}" _recipe_hash)
-string(SHA256 _lock_hash "${_lock_hash}${_recipe_hash}")
+set(_fido_lto "")
+if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+  set(_fido_lto " -flto")
+endif()
+string(SHA256 _lock_hash "${_lock_hash}${_recipe_hash}${_fido_lto}")
 string(SUBSTRING "${_lock_hash}" 0 12 _lock_hash)
 set(_fido_prefix "${CMAKE_BINARY_DIR}/fido-${_lock_hash}")
 set(_fido_lib "${_fido_prefix}/lib")
-# The libraries are always optimized: Argon2id is not the only slow path in a debug build.
+# The libraries are always optimized for size (FIDO runs only a few ops per unlock).
+if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+  set(_fido_opt_flags "-Oz${_fido_lto} -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables -fmerge-all-constants")
+else()
+  set(_fido_opt_flags "-Os -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables -fmerge-all-constants")
+endif()
 set(_fido_common
   -G "${CMAKE_GENERATOR}"
-  -DCMAKE_BUILD_TYPE=Release
+  -DCMAKE_BUILD_TYPE=MinSizeRel
   "-DCMAKE_INSTALL_PREFIX=${_fido_prefix}"
   -DCMAKE_INSTALL_LIBDIR=lib
   -DCMAKE_INSTALL_INCLUDEDIR=include
   -DBUILD_SHARED_LIBS=OFF
   -DCMAKE_POSITION_INDEPENDENT_CODE=ON
   -DCMAKE_C_VISIBILITY_PRESET=hidden
+  "-DCMAKE_C_FLAGS_MINSIZEREL=${_fido_opt_flags} -DNDEBUG"
   "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
   "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}")
 if(CMAKE_TOOLCHAIN_FILE)
@@ -53,8 +63,16 @@ set(_crypto_lib "${_fido_lib}/libcrypto.a")
 set(_fido2_lib "${_fido_lib}/libfido2.a")
 set(_cbor_lib "${_fido_lib}/libcbor.a")
 
-# OpenSSL: libcrypto only, no shared libraries, modules, tests, documentation or command-line tool.
-set(_ossl_flags)
+# OpenSSL: minimal libcrypto for libfido2 only (EC/P-256, RSA, Ed25519, SHA-256, HMAC, AES-CBC, X509/ASN1).
+# Disable unused algorithms, protocols, PQC, assembly tables and error strings so libcrypto stays tiny.
+if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+  set(_ossl_flags -Oz -ffunction-sections -fdata-sections -fvisibility=hidden -fno-asynchronous-unwind-tables -fno-unwind-tables -fmerge-all-constants)
+  if(_fido_lto)
+    list(APPEND _ossl_flags -flto)
+  endif()
+else()
+  set(_ossl_flags -Os -ffunction-sections -fdata-sections -fvisibility=hidden -fno-asynchronous-unwind-tables -fno-unwind-tables -fmerge-all-constants)
+endif()
 if(APPLE)
   set(_ossl_arch "${CMAKE_OSX_ARCHITECTURES}")
   if(NOT _ossl_arch)
@@ -108,7 +126,21 @@ ExternalProject_Add(room237_openssl
   BINARY_DIR "${_fido_prefix}-build/openssl"
   CONFIGURE_COMMAND ${_ossl_env} "${ROOM237_PERL}" <SOURCE_DIR>/Configure ${_ossl_target} ${_ossl_flags}
     "--prefix=${_ossl_prefix}" --libdir=lib --openssldir=/etc/ssl
-    no-shared no-module no-tests no-docs no-apps no-legacy no-engine no-ui-console no-quic no-autoload-config -fPIC
+    no-shared no-module no-tests no-docs no-apps no-legacy no-engine no-ui-console no-quic no-autoload-config
+    no-asm no-err no-filenames no-autoerrinit no-dso no-async no-comp no-gost
+    no-ssl no-tls no-dtls no-dtls1 no-dtls1-method no-tls1 no-tls1-method no-tls1_1 no-tls1_2 no-tls1_3
+    no-sock no-http no-dgram no-srtp no-nextprotoneg no-psk no-srp
+    no-ct no-cms no-ocsp no-ts no-cmp no-rfc3779 no-multiblock no-acvp-tests
+    no-sm2 no-sm3 no-sm4 no-camellia no-aria no-seed no-idea no-rc2 no-rc4 no-rc5 no-bf no-cast no-des
+    no-md4 no-cmac no-mdc2 no-whirlpool no-rmd160 no-blake2 no-chacha no-poly1305 no-scrypt no-siphash no-argon2
+    no-padlockeng no-rdrand no-afalgeng no-devcryptoeng
+    no-ml-dsa no-ml-kem no-slh-dsa
+    no-ec2m no-dsa no-dh no-siv no-ocb
+    no-cached-fetch no-default-thread-pool no-thread-pool
+    no-fips-securitychecks no-fips-post no-fips-jitter no-jitter no-secure-memory no-sm2-precomp
+    no-ssl-trace no-trace no-pinshared no-atexit no-autoalginit
+    no-dynamic-engine no-static-engine no-loadereng no-capieng no-winstore no-uplink
+    no-ktls no-sctp no-tfo no-tls-deprecated-ec no-weak-ssl-ciphers no-integrity-only-ciphers no-sslkeylog -fPIC
   BUILD_COMMAND "${ROOM237_MAKE}" -j${_jobs} build_libs
   INSTALL_COMMAND "${ROOM237_MAKE}" install_dev "DESTDIR=${_ossl_stage}"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory "${_ossl_stage}${_ossl_prefix}/include" "${_fido_prefix}/include"
@@ -138,7 +170,7 @@ file(WRITE "${_fido_lib}/pkgconfig/libcrypto.pc" "Name: OpenSSL-libcrypto\nDescr
 # libfido2 always compiles with -Werror; newer compilers warn about its Windows paths (an unused parameter, a 32-bit
 # u_long compared with SIZE_MAX, a prototype without parameters in its copy of webauthn.h). Those stay warnings; every
 # other diagnostic keeps failing the build.
-set(_fido2_cflags "-Wno-error=unused-parameter -Wno-error=deprecated-declarations -Wno-error=strict-prototypes")
+set(_fido2_cflags "${_fido_opt_flags} -Wno-error=unused-parameter -Wno-error=deprecated-declarations -Wno-error=strict-prototypes")
 set(_fido2_extra)
 if(MINGW)
   # mingw-w64 defines clock_gettime inline in pthread_time.h, which libfido2's check does not see.

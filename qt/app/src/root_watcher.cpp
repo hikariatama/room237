@@ -21,7 +21,10 @@ void RootWatcher::start(const QString &root) {
   stamps_.clear();
   startNative(root);
   stamps_.insert(root, stampOf(root));
-#ifndef Q_OS_MACOS
+#ifdef Q_OS_MACOS
+  // FSEvents delivers local changes immediately; keep a slower fallback poll for network mounts.
+  pollTimer_.setInterval(stream_ ? 5000 : 1000);
+#else
   // Native inotify/ReadDirectoryChangesW handles local events; keep a slower fallback poll for network mounts.
   pollTimer_.setInterval(native_ ? 5000 : 1000);
 #endif

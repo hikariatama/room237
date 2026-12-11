@@ -535,7 +535,7 @@ void AlbumTree::dragMoveEvent(QDragMoveEvent *event) {
     }
     event->acceptProposedAction();
   } else if (!target.isEmpty()) {
-    event->setDropAction(media ? Qt::MoveAction : Qt::CopyAction);
+    event->setDropAction(media && (event->possibleActions() & Qt::MoveAction) ? Qt::MoveAction : Qt::CopyAction);
     event->accept();
   } else {
     event->ignore();
@@ -566,7 +566,7 @@ void AlbumTree::dropEvent(QDropEvent *event) {
     event->acceptProposedAction();
     emit albumDropped(QString::fromUtf8(mime->data(QString::fromLatin1(kAlbumMime))), target);
   } else if (!target.isEmpty() && mime->hasFormat(QString::fromLatin1(kMediaMime))) {
-    event->setDropAction(Qt::MoveAction);
+    event->setDropAction((event->possibleActions() & Qt::MoveAction) ? Qt::MoveAction : Qt::CopyAction);
     event->accept();
     emit mediaDropped(target);
   } else if (!target.isEmpty() && mime->hasUrls()) {

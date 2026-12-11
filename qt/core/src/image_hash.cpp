@@ -170,19 +170,28 @@ QByteArray blockhash(const Pixels &image, int hwidth, int hheight) {
   }
   std::vector<float> blocks(size_t(hwidth) * size_t(hheight), 0.0f);
   const float bw = float(iwidth) / float(hwidth), bh = float(iheight) / float(hheight);
+  // img_hash adds `1. % block_width`, not (x + 1) % block_width; hoist the loop-invariant fmodf calls.
+  const float xRem = std::fmod(1.0f, bw), yRem = std::fmod(1.0f, bh);
+  const int channels = image.channels;
   auto add = [&](quint32 bx, quint32 by, float value) { blocks[size_t(by) * size_t(hwidth) + size_t(bx)] += value; };
   for (int yi = 0; yi < iheight; ++yi) {
+    const float y = float(yi);
+    const float blockY = y / bh;
+    const float yMod = y + yRem;
+    const float yTrunc = std::trunc(yMod);
+    const float weightTop = yMod - yTrunc, weightBottom = 1.0f - weightTop;
+    const quint32 top = quint32(std::floor(blockY));
+    const quint32 bottom = yTrunc == 0.0f ? quint32(std::ceil(blockY)) : top;
+    const quint8 *row = pixels + size_t(yi) * size_t(iwidth) * size_t(channels);
     for (int xi = 0; xi < iwidth; ++xi) {
-      const float sum = float(sumPixel(pixels + (size_t(yi) * size_t(iwidth) + size_t(xi)) * size_t(image.channels), image.channels));
-      const float x = float(xi), y = float(yi);
-      const float blockX = x / bw, blockY = y / bh;
-      // img_hash adds `1. % block_width`, not (x + 1) % block_width; the result must match it.
-      const float xMod = x + std::fmod(1.0f, bw), yMod = y + std::fmod(1.0f, bh);
-      const float weightLeft = xMod - std::trunc(xMod), weightRight = 1.0f - weightLeft;
-      const float weightTop = yMod - std::trunc(yMod), weightBottom = 1.0f - weightTop;
-      const quint32 left = quint32(std::floor(blockX)), top = quint32(std::floor(blockY));
-      const quint32 right = std::trunc(xMod) == 0.0f ? quint32(std::ceil(blockX)) : left;
-      const quint32 bottom = std::trunc(yMod) == 0.0f ? quint32(std::ceil(blockY)) : top;
+      const float sum = float(sumPixel(row + size_t(xi) * size_t(channels), channels));
+      const float x = float(xi);
+      const float blockX = x / bw;
+      const float xMod = x + xRem;
+      const float xTrunc = std::trunc(xMod);
+      const float weightLeft = xMod - xTrunc, weightRight = 1.0f - weightLeft;
+      const quint32 left = quint32(std::floor(blockX));
+      const quint32 right = xTrunc == 0.0f ? quint32(std::ceil(blockX)) : left;
       add(left, top, sum * weightLeft * weightTop);
       add(left, bottom, sum * weightLeft * weightBottom);
       add(right, top, sum * weightRight * weightTop);

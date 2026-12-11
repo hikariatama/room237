@@ -38,7 +38,9 @@ QString albumId(const QString &root, const QString &album);
 std::optional<QString> libraryRoot(const QString &album);
 // Caller owns metadata admission; this derived index never locks metadata.
 void publish(const QString &album, const QString &name, const FileMetaEntry &entry);
+void publishBatch(const QString &album, const QHash<QString, FileMetaEntry> &rows);
 void forget(const QString &album, const QStringList &names);
+void rebaseAlbum(const QString &root, const QString &oldId, const QString &newId);
 int scanAlbum(const QString &root, const QString &album);
 int scanAlbumIfNeeded(const QString &root, const QString &album, bool force, const Directory *pending = nullptr);
 void initialize(const QString &root);

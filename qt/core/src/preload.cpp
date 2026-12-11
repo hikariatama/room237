@@ -443,13 +443,15 @@ void scheduleThumbHashScan() {
         } catch (const Error &) {
         }
         try {
-          album_db::FileReader reader(metadata::albumMetaPath(album));
+          const album_db::Rows rows = album_db::readAllFiles(metadata::albumMetaPath(album));
           for (const DirEntry &file : readDir(album)) {
             if (shuttingDown.load() || outsideRoot(album)) break;
-            if (!file.isFile || !metadata::isImageMedia(album, file.name) || hidden.contains(file.name)) continue;
+            if (!file.isFile || hidden.contains(file.name)) continue;
+            const auto it = rows.constFind(file.name);
+            const std::optional<FileMetaEntry> entry = it != rows.cend() ? std::optional<FileMetaEntry>(*it) : std::nullopt;
+            if (!metadata::isImageMediaFromEntry(file.name, entry)) continue;
             const QString filePath = path::join(album, file.name);
             if (seen.contains(filePath)) continue;
-            const std::optional<FileMetaEntry> entry = reader.get(file.name);
             if (hashEntryReady(filePath, entry, config)) continue;
             seen.insert(filePath);
             allCandidates << filePath;
@@ -504,7 +506,7 @@ void discoverDir(const QString &dir, const std::shared_ptr<std::atomic<bool>> &c
   createDerivedDir(thumbDir);
   thumb::removeLegacyPreviewLocks(thumbDir);
   metadata::prepareDatabase(dir);
-  album_db::FileReader reader(metadata::albumMetaPath(dir));
+  const album_db::Rows rows = album_db::readAllFiles(metadata::albumMetaPath(dir));
   const QString version = settings.thumbVersion();
   const HashConfig hashConfig = settings.hashConfig();
   const QSet<QString> hidden = metadata::hiddenHeicNames(dir);
@@ -514,7 +516,8 @@ void discoverDir(const QString &dir, const std::shared_ptr<std::atomic<bool>> &c
     const QString filePath = path::join(dir, file.name);
     if (path::hasExtension(filePath, {"heic"}) && hidden.contains(file.name)) continue;
     if (!constants::isMedia(filePath)) continue;
-    const std::optional<FileMetaEntry> cached = reader.get(file.name);
+    const auto rowIt = rows.constFind(file.name);
+    const std::optional<FileMetaEntry> cached = rowIt != rows.cend() ? std::optional<FileMetaEntry>(*rowIt) : std::nullopt;
     const bool thumbStale = !(cached && thumb::cachedPreviewsCurrent(filePath, thumbDir, *cached, version));
     if (thumbStale) out.thumbs.emplace_back(filePath, ThumbTask{thumbDir});
     // A file whose preview was made from bytes of the same time and size (a copied or restored library) is checked by
@@ -524,7 +527,7 @@ void discoverDir(const QString &dir, const std::shared_ptr<std::atomic<bool>> &c
     if (!sameContentCandidate && !(cached && metadata::metadataCacheCurrentWithSettings(filePath, *cached, settings))) {
       out.meta.emplace_back(filePath, Unit{});
     }
-    if (metadata::isImageMedia(dir, file.name) && !hashEntryReady(filePath, cached, hashConfig)) {
+    if (metadata::isImageMediaFromEntry(file.name, cached) && !hashEntryReady(filePath, cached, hashConfig)) {
       out.hashes << filePath;
     }
   }

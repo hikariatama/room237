@@ -118,7 +118,9 @@ GalleryView::GalleryView(GalleryModel *model, ThumbPipeline *pipeline, QWidget *
     if (const QString shown = model_->root + QLatin1Char('\n') + model_->album; shown != shownAlbum_) {
       shownAlbum_ = shown;
       focus_ = anchor_ = -1;
+      stale_.clear();
     }
+    if (model_->total() == 0) stale_.clear();
     springs_.clear();
     hoverHit_ = HitNone;
     relayout();
@@ -553,6 +555,7 @@ int GalleryView::indexAt(QPoint p) const {
   }
   const double s = step();
   const int y = p.y() + verticalScrollBar()->value();
+  if (y < 0 || p.x() < 0) return -1;
   const int row = int(y / s), col = int(p.x() / s);
   if (col < 0 || col >= columns_ || p.x() - col * s > tilePoints() || y - row * s > tilePoints()) return -1;
   const int index = row * columns_ + col;
