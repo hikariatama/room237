@@ -216,6 +216,7 @@ INI
 
     FF_PLATFORM_FLAGS+=(
       --enable-cross-compile --arch=x86_64 --target-os=mingw32
+      --cross-prefix=x86_64-w64-mingw32-
       --cc=r237-cc --cxx=r237-cxx
       --ar=x86_64-w64-mingw32-ar --ranlib=x86_64-w64-mingw32-ranlib --strip=x86_64-w64-mingw32-strip
       --windres=x86_64-w64-mingw32-windres
@@ -397,7 +398,7 @@ case "$TARGET" in
 
   windows-x86_64)
     cp "$STAGE_ROOT/bin/ffmpeg.exe" "$OUT_DIR/bin/ffmpeg.exe"
-    cp "$STAGE_ROOT"/bin/av*.dll "$STAGE_ROOT"/bin/sw*.dll "$OUT_DIR/bin/"
+    cp "$STAGE_ROOT"/bin/av*-[0-9]*.dll "$STAGE_ROOT"/bin/sw*-[0-9]*.dll "$OUT_DIR/bin/"
     x86_64-w64-mingw32-strip --strip-all "$OUT_DIR/bin/ffmpeg.exe"
     x86_64-w64-mingw32-strip --strip-unneeded "$OUT_DIR"/bin/*.dll
     ;;

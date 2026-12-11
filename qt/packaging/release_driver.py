@@ -130,7 +130,16 @@ def main():
         records.append({'name': name, 'command': shown, 'exit_code': result.returncode, 'wall_seconds': round(time.monotonic() - start, 3)})
         (work / 'commands.json').write_text(json.dumps(records, indent=2) + '\n')
         if result.returncode:
-            raise RuntimeError(f'{name} exited {result.returncode}; see {work / (name + ".log")}')
+            log_path = work / f'{name}.log'
+            try:
+                tail = log_path.read_text(errors='replace').splitlines()[-120:]
+                if tail:
+                    print(f'--- {name}.log (tail) ---', file=sys.stderr, flush=True)
+                    print('\n'.join(tail), file=sys.stderr, flush=True)
+                    print(f'--- end {name}.log ---', file=sys.stderr, flush=True)
+            except OSError:
+                pass
+            raise RuntimeError(f'{name} exited {result.returncode}; see {log_path}')
 
     disk()
     snap = work / 'source'

@@ -34,7 +34,7 @@ static QImage decodeThumbnailPlain(const QString &path, int size, int height) {
     bytes = f.read(64 << 20);
   }
   if (bytes.isEmpty()) return {};
-  if (bytes.size() >= 8 && memcmp(bytes.constData(), "R237ENC1", 8) == 0) {
+  if (bytes.startsWith("R237ENC1")) {
     bytes = SecureMedia::read(path, 64 << 20);
     if (bytes.isEmpty()) return {};
   }

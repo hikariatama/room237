@@ -98,7 +98,7 @@ HERE="$(dirname "$(readlink -f "$0")")"
 exec "$HERE/usr/room237/room237" "$@"
 RUN
 chmod 755 "$APPDIR/AppRun"
-ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$DEPS/appimagetool" --comp xz --runtime-file "$DEPS/runtime-x86_64" "$APPDIR" "$OUT/Room237-$VERSION-linux-x86_64.AppImage" 2>&1 | tail -1
+ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$DEPS/appimagetool" --runtime-file "$DEPS/runtime-x86_64" "$APPDIR" "$OUT/Room237-$VERSION-linux-x86_64.AppImage" 2>&1 | tail -1
 # deb: installs under /opt; updates go through the package manager.
 DEB=$OUT/stage/deb
 rm -rf "$DEB"; mkdir -p "$DEB/DEBIAN" "$DEB/opt" "$DEB/usr/bin" "$DEB/usr/share/applications" "$DEB/usr/share/icons/hicolor/512x512/apps"
